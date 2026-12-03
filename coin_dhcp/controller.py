@@ -137,7 +137,12 @@ class Controller:
         return f"{self.parent_iface}.{vlan}"
 
     def _run_ip(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["ip", *args], check=check, text=True, capture_output=True)
+        try:
+            return subprocess.run(["ip", *args], check=check, text=True, capture_output=True)
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or str(exc)).strip()
+            command = " ".join(["ip", *args])
+            raise ControllerError(f"{command} failed: {detail}", 502) from exc
 
     def _ensure_vlan(self, vlan: int) -> None:
         name = self._ifname(vlan)
@@ -182,7 +187,12 @@ class Controller:
                 # DHCPv6-PD-only links have no global address from the delegated prefix.
                 # Explicit interface selection binds this scope to the delivery VLAN.
                 "interface": self._ifname(s["vlan"]),
-                "pd-pools": [{"prefix": s["ipv6_prefix"], "prefix-len": 64, "delegated-len": 64}],
+                # Kea expects a bare IPv6 address in `prefix`; lengths are separate fields.
+                "pd-pools": [{
+                    "prefix": str(ipaddress.ip_network(s["ipv6_prefix"]).network_address),
+                    "prefix-len": 64,
+                    "delegated-len": 64,
+                }],
             } for sid, s in sorted(services.items())],
             "loggers": [{"name": "kea-dhcp6", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
