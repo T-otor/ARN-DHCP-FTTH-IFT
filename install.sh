@@ -63,6 +63,7 @@ if [[ ! "$API_PORT" =~ ^[0-9]{1,5}$ ]] || (( API_PORT < 1 || API_PORT > 65535 ))
   echo "COIN_API_PORT doit être compris entre 1 et 65535." >&2
   exit 1
 fi
+DHCP4_SERVER_IDENTIFIER=${DHCP4_SERVER_IDENTIFIER:-$(ip -4 -o addr show dev lo scope global 2>/dev/null | awk 'NR == 1 { split($4, a, "/"); print a[1] }')}
 
 echo "Installation des paquets Debian/Ubuntu..."
 # Prevent package post-install scripts from briefly starting Kea with default scopes.
@@ -148,6 +149,7 @@ COIN_API_BIND=$API_BIND
 COIN_API_PORT=$API_PORT
 KEA4_UNIT=$KEA4_UNIT
 KEA6_UNIT=$KEA6_UNIT
+DHCP4_SERVER_IDENTIFIER=$DHCP4_SERVER_IDENTIFIER
 EOF
 chmod 0600 /etc/coin-dhcp/environment
 
@@ -168,6 +170,7 @@ systemctl restart coin-dhcp.service
 echo
 echo "Installation terminée."
 echo "Trunk FTTO : $PARENT_IFACE"
+echo "Identifiant serveur DHCPv4 : ${DHCP4_SERVER_IDENTIFIER:-Kea choisira l'adresse de l'interface}"
 echo "API locale : http://${API_BIND}:${API_PORT}"
 echo "Jeton COIN : $TOKEN"
 echo "Services : $KEA4_UNIT, $KEA6_UNIT, $KEA_CTRL_UNIT, coin-dhcp.service"

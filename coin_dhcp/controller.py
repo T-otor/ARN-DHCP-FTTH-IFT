@@ -24,7 +24,8 @@ class ControllerError(Exception):
 class Controller:
     def __init__(self, parent_iface: str, state_file: Path, kea_url: str,
                  kea_user: str, kea_password_file: Path,
-                 kea4_unit: str, kea6_unit: str):
+                 kea4_unit: str, kea6_unit: str,
+                 dhcp4_server_identifier: str | None):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
             raise ValueError("Invalid FTTO_PARENT_IFACE")
         self.parent_iface = parent_iface
@@ -34,6 +35,7 @@ class Controller:
         self.kea_password_file = kea_password_file
         self.kea4_unit = kea4_unit
         self.kea6_unit = kea6_unit
+        self.dhcp4_server_identifier = dhcp4_server_identifier
         self.kea4_socket = Path(os.getenv("KEA4_CONTROL_SOCKET", "/run/kea/kea4-ctrl-socket"))
         self.kea6_socket = Path(os.getenv("KEA6_CONTROL_SOCKET", "/run/kea/kea6-ctrl-socket"))
         self.lock = threading.RLock()
@@ -45,12 +47,21 @@ class Controller:
         if not parent:
             # Keep imports and /healthz usable while making mutations fail closed.
             parent = "UNCONFIGURED"
+        server_id = os.getenv("DHCP4_SERVER_IDENTIFIER", "").strip() or None
+        if server_id:
+            try:
+                parsed_server_id = ipaddress.ip_address(server_id)
+            except ValueError as exc:
+                raise ValueError("DHCP4_SERVER_IDENTIFIER must be an IPv4 address") from exc
+            if parsed_server_id.version != 4:
+                raise ValueError("DHCP4_SERVER_IDENTIFIER must be an IPv4 address")
+            server_id = str(parsed_server_id)
         return cls(parent, Path(os.getenv("COIN_STATE_FILE", "/var/lib/coin-dhcp/services.json")),
                    os.getenv("KEA_CONTROL_URL", "http://127.0.0.1:8000/"),
                    os.getenv("KEA_CONTROL_USER", "coin-dhcp"),
                    Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")),
                    os.getenv("KEA4_UNIT", "kea-dhcp4-server.service"),
-                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"))
+                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"), server_id)
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         try:
@@ -166,6 +177,11 @@ class Controller:
 
     def _kea_configs(self, services: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
         interfaces = sorted({self._ifname(s["vlan"]) for s in services.values()})
+        dhcp4_option_data = [{"name": "subnet-mask", "data": "255.255.255.255"}]
+        if self.dhcp4_server_identifier:
+            dhcp4_option_data.append({
+                "name": "dhcp-server-identifier", "data": self.dhcp4_server_identifier
+            })
         dhcp4 = {
             "interfaces-config": {"interfaces": interfaces},
             "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
@@ -177,7 +193,7 @@ class Controller:
                 "id": self._subnet_id(sid, s), "subnet": s["ipv4"],
                 "interface": self._ifname(s["vlan"]),
                 "pools": [{"pool": s["ipv4"]}],
-                "option-data": [{"name": "subnet-mask", "data": "255.255.255.255"}],
+                "option-data": dhcp4_option_data,
             } for sid, s in sorted(services.items())],
             "loggers": [{"name": "kea-dhcp4", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
