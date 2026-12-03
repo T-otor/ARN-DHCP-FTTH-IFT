@@ -48,6 +48,16 @@ class Controller:
             # Keep imports and /healthz usable while making mutations fail closed.
             parent = "UNCONFIGURED"
         server_id = os.getenv("DHCP4_SERVER_IDENTIFIER", "").strip() or None
+        if not server_id:
+            try:
+                result = subprocess.run(
+                    ["ip", "-4", "-o", "address", "show", "dev", "lo", "scope", "global"],
+                    check=True, text=True, capture_output=True,
+                )
+                match = re.search(r"\binet\s+([0-9.]+)/", result.stdout)
+                server_id = match.group(1) if match else None
+            except (OSError, subprocess.CalledProcessError):
+                server_id = None
         if server_id:
             try:
                 parsed_server_id = ipaddress.ip_address(server_id)
@@ -168,7 +178,19 @@ class Controller:
         probe = self._run_ip("link", "show", "dev", name, check=False)
         if probe.returncode:
             self._run_ip("link", "add", "link", self.parent_iface, "name", name, "type", "vlan", "id", str(vlan))
+        # Kea's DHCPv4 raw socket needs a usable IPv4 address on the listening
+        # interface. Keep this transport address separate from the client's /32.
+        address_check = self._run_ip("-4", "-o", "address", "show", "dev", name)
+        if " inet " not in f" {address_check.stdout} ":
+            server_ip = self._vlan_server_address(vlan)
+            self._run_ip("address", "replace", f"{server_ip}/32", "dev", name, "scope", "link")
         self._run_ip("link", "set", "dev", name, "up")
+
+    @staticmethod
+    def _vlan_server_address(vlan: int) -> str:
+        # Map VLAN 1..4094 to unique addresses 169.254.1.1..169.254.17.254.
+        host = 256 + vlan
+        return f"169.254.{host // 256}.{host % 256}"
 
     def _remove_vlan_if_unused(self, vlan: int, services: dict[str, dict[str, Any]]) -> None:
         if any(s["vlan"] == vlan for s in services.values()):

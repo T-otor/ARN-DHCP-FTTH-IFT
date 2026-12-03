@@ -8,6 +8,7 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 - L'IPv4 `/32` est l'unique adresse du pool sur son VLAN. Le premier client DHCPv4 du VLAN la reçoit ; le bail Kea la maintient liée à son client tant qu'il est valide. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
 - Le `/64` reçu de COIN est délégué en DHCPv6-PD (IA_PD) au routeur qui le demande sur le VLAN. Il faut configurer le routeur client pour demander un préfixe et l'annoncer sur son LAN.
 - Le serveur écoute les interfaces VLAN locales, pas un relais. L'interface parente est le trunk FTTO.
+- Le contrôleur donne à chaque interface VLAN une IPv4 serveur `169.254.x.y/32` déterministe et distincte de l'adresse client. Elle permet à Kea d'ouvrir son socket DHCPv4 et n'est pas distribuée au client.
 - L'installateur prend l'IPv4 globale de `lo` comme identifiant serveur DHCPv4 si elle existe. Cette adresse est distincte du `/32` client et doit être joignable par le client pour ses renouvellements.
 - Le contrôleur ne devine pas de passerelle IPv4. Un `/32` a besoin d'un modèle de routage défini par l'opérateur (par exemple option DHCP 121, ou next-hop configuré côté client) pour donner de la connectivité au-delà du lien.
 
