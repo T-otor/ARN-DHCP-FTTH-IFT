@@ -22,7 +22,8 @@ class ControllerError(Exception):
 
 class Controller:
     def __init__(self, parent_iface: str, state_file: Path, kea_url: str,
-                 kea_user: str, kea_password_file: Path):
+                 kea_user: str, kea_password_file: Path,
+                 kea4_unit: str, kea6_unit: str):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
             raise ValueError("Invalid FTTO_PARENT_IFACE")
         self.parent_iface = parent_iface
@@ -30,6 +31,8 @@ class Controller:
         self.kea_url = kea_url
         self.kea_user = kea_user
         self.kea_password_file = kea_password_file
+        self.kea4_unit = kea4_unit
+        self.kea6_unit = kea6_unit
         self.lock = threading.RLock()
         self.services: dict[str, dict[str, Any]] = self._load_state()
 
@@ -42,7 +45,9 @@ class Controller:
         return cls(parent, Path(os.getenv("COIN_STATE_FILE", "/var/lib/coin-dhcp/services.json")),
                    os.getenv("KEA_CONTROL_URL", "http://127.0.0.1:8000/"),
                    os.getenv("KEA_CONTROL_USER", "coin-dhcp"),
-                   Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")))
+                   Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")),
+                   os.getenv("KEA4_UNIT", "kea-dhcp4-server.service"),
+                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"))
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         try:
@@ -65,7 +70,7 @@ class Controller:
             self._assert_unique(candidate)
             try:
                 self._ensure_vlan(assignment["vlan"])
-                self._apply_kea(candidate)
+                self._apply_kea_with_interface_refresh(candidate)
                 self._save(candidate)
             except Exception as exc:
                 # If config-set succeeded but state persistence failed, restore the previous view.
@@ -91,7 +96,7 @@ class Controller:
                 raise RuntimeError("FTTO_PARENT_IFACE is not configured")
             for vlan in sorted({s["vlan"] for s in self.services.values()}):
                 self._ensure_vlan(vlan)
-            self._apply_kea(self.services)
+            self._apply_kea_with_interface_refresh(self.services)
 
     def delete(self, service_id: str) -> None:
         with self.lock:
@@ -228,6 +233,24 @@ class Controller:
                 raise ControllerError(f"Kea {service} control request failed: {exc}", 502) from exc
             if not isinstance(result, list) or not result or result[0].get("result") != 0:
                 raise ControllerError(f"Kea {service} rejected config: {result}", 502)
+
+    def _apply_kea_with_interface_refresh(self, services: dict[str, dict[str, Any]]) -> None:
+        try:
+            self._apply_kea(services)
+        except ControllerError as exc:
+            if "is not present in the system" not in str(exc):
+                raise
+            # Kea 2.6's interface cache may predate a VLAN created by this request.
+            # Restarting after the link exists refreshes it; config-set restores all scopes.
+            try:
+                subprocess.run(
+                    ["systemctl", "restart", self.kea4_unit, self.kea6_unit],
+                    check=True, text=True, capture_output=True,
+                )
+            except subprocess.CalledProcessError as restart_error:
+                detail = (restart_error.stderr or restart_error.stdout or str(restart_error)).strip()
+                raise ControllerError(f"Could not refresh Kea interfaces: {detail}", 502) from restart_error
+            self._apply_kea(services)
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
