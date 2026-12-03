@@ -4,5 +4,7 @@ FTTO_PARENT_IFACE=enp1s0
 KEA_CONTROL_URL=http://127.0.0.1:8000/
 KEA_CONTROL_USER=coin-dhcp
 KEA_CONTROL_PASSWORD_FILE=/etc/kea/kea-api-password
+KEA4_CONTROL_SOCKET=/run/kea/kea4-ctrl-socket
+KEA6_CONTROL_SOCKET=/run/kea/kea6-ctrl-socket
 COIN_API_BIND=127.0.0.1
 COIN_API_PORT=8080

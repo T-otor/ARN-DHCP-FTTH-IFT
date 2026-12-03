@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,6 +34,8 @@ class Controller:
         self.kea_password_file = kea_password_file
         self.kea4_unit = kea4_unit
         self.kea6_unit = kea6_unit
+        self.kea4_socket = Path(os.getenv("KEA4_CONTROL_SOCKET", "/run/kea/kea4-ctrl-socket"))
+        self.kea6_socket = Path(os.getenv("KEA6_CONTROL_SOCKET", "/run/kea/kea6-ctrl-socket"))
         self.lock = threading.RLock()
         self.services: dict[str, dict[str, Any]] = self._load_state()
 
@@ -250,6 +253,16 @@ class Controller:
             except subprocess.CalledProcessError as restart_error:
                 detail = (restart_error.stderr or restart_error.stdout or str(restart_error)).strip()
                 raise ControllerError(f"Could not refresh Kea interfaces: {detail}", 502) from restart_error
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if self.kea4_socket.exists() and self.kea6_socket.exists():
+                    break
+                time.sleep(0.2)
+            else:
+                missing = [str(path) for path in (self.kea4_socket, self.kea6_socket) if not path.exists()]
+                raise ControllerError(
+                    f"Kea restarted but control sockets did not appear: {', '.join(missing)}", 502
+                )
             self._apply_kea(services)
 
     def _save(self, data: dict[str, dict[str, Any]]) -> None:
