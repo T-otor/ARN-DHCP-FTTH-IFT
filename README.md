@@ -22,7 +22,7 @@ sudo bash ./install.sh
 
 Le script demande le nom de l'interface trunk si `FTTO_PARENT_IFACE` n'est pas défini et génère un jeton COIN si `COIN_API_TOKEN` n'est pas défini. Ces deux variables permettent une installation sans interaction. Il installe Kea/Python, sauvegarde les configurations Kea existantes, configure les services systemd et démarre la stack.
 
-Par défaut l'API écoute sur `127.0.0.1:8080`. Pour que COIN l'appelle à distance, la publier derrière un reverse proxy TLS et définir `COIN_API_BIND` dans `/etc/coin-dhcp/environment` selon ce montage. Le Control Agent Kea reste local sur `127.0.0.1:8000`.
+Par défaut l'API écoute sur `127.0.0.1:8080`. Pour que COIN l'appelle à distance, la publier derrière un reverse proxy TLS et définir `COIN_API_BIND` dans `/etc/coin-dhcp/environment` selon ce montage. Le Control Agent Kea reste local sur `127.0.0.1:8000`, protégé par Basic Auth avec un secret généré par l'installateur.
 
 ## API COIN
 

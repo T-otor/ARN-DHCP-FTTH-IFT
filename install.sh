@@ -123,6 +123,15 @@ install -m 0644 "$SCRIPT_DIR/deploy/kea-dhcp4.conf" /etc/kea/kea-dhcp4.conf
 install -m 0644 "$SCRIPT_DIR/deploy/kea-dhcp6.conf" /etc/kea/kea-dhcp6.conf
 install -m 0644 "$SCRIPT_DIR/deploy/kea-ctrl-agent.conf" /etc/kea/kea-ctrl-agent.conf
 
+KEA_API_PASSWORD="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+KEA_CTRL_USER="$(systemctl show "$KEA_CTRL_UNIT" -p User --value)"
+KEA_CTRL_GROUP="$(systemctl show "$KEA_CTRL_UNIT" -p Group --value)"
+KEA_CTRL_USER=${KEA_CTRL_USER:-root}
+KEA_CTRL_GROUP=${KEA_CTRL_GROUP:-$(id -gn "$KEA_CTRL_USER")}
+printf '%s\n' "$KEA_API_PASSWORD" > /etc/kea/kea-api-password
+chown "$KEA_CTRL_USER:$KEA_CTRL_GROUP" /etc/kea/kea-api-password
+chmod 0640 /etc/kea/kea-api-password
+
 cp -a "$SCRIPT_DIR/coin_dhcp" /opt/coin-dhcp/
 install -m 0644 "$SCRIPT_DIR/pyproject.toml" /opt/coin-dhcp/pyproject.toml
 python3 -m venv /opt/coin-dhcp/.venv
@@ -161,4 +170,5 @@ echo "API locale : http://${API_BIND}:${API_PORT}"
 echo "Jeton COIN : $TOKEN"
 echo "Services : $KEA4_UNIT, $KEA6_UNIT, $KEA_CTRL_UNIT, coin-dhcp.service"
 echo "Le jeton est aussi conservé dans /etc/coin-dhcp/environment (droits 600)."
+echo "Le secret local du Control Agent Kea est dans /etc/kea/kea-api-password."
 echo "Pour un appel COIN distant, publier l'API derrière un reverse proxy TLS."

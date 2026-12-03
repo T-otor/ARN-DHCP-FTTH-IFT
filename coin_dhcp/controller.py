@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ipaddress
+import base64
 import json
 import os
 import re
@@ -20,12 +21,15 @@ class ControllerError(Exception):
 
 
 class Controller:
-    def __init__(self, parent_iface: str, state_file: Path, kea_url: str):
+    def __init__(self, parent_iface: str, state_file: Path, kea_url: str,
+                 kea_user: str, kea_password_file: Path):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
             raise ValueError("Invalid FTTO_PARENT_IFACE")
         self.parent_iface = parent_iface
         self.state_file = state_file
         self.kea_url = kea_url
+        self.kea_user = kea_user
+        self.kea_password_file = kea_password_file
         self.lock = threading.RLock()
         self.services: dict[str, dict[str, Any]] = self._load_state()
 
@@ -36,7 +40,9 @@ class Controller:
             # Keep imports and /healthz usable while making mutations fail closed.
             parent = "UNCONFIGURED"
         return cls(parent, Path(os.getenv("COIN_STATE_FILE", "/var/lib/coin-dhcp/services.json")),
-                   os.getenv("KEA_CONTROL_URL", "http://127.0.0.1:8000/"))
+                   os.getenv("KEA_CONTROL_URL", "http://127.0.0.1:8000/"),
+                   os.getenv("KEA_CONTROL_USER", "coin-dhcp"),
+                   Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")))
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         try:
@@ -195,9 +201,16 @@ class Controller:
         ids = [self._subnet_id(k, v) for k, v in services.items()]
         if len(ids) != len(set(ids)):
             raise ControllerError("Kea subnet ID collision", 409)
+        try:
+            password = self.kea_password_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ControllerError(f"Cannot read Kea API password file: {exc}", 503) from exc
+        auth = base64.b64encode(f"{self.kea_user}:{password}".encode("utf-8")).decode("ascii")
         for service, config in (("dhcp4", {"Dhcp4": cfg4}), ("dhcp6", {"Dhcp6": cfg6})):
             payload = json.dumps({"command": "config-set", "service": [service], "arguments": config}).encode()
-            request = urllib.request.Request(self.kea_url, payload, {"Content-Type": "application/json"})
+            request = urllib.request.Request(self.kea_url, payload, {
+                "Content-Type": "application/json", "Authorization": f"Basic {auth}"
+            })
             try:
                 with urllib.request.urlopen(request, timeout=5) as response:
                     result = json.loads(response.read())
