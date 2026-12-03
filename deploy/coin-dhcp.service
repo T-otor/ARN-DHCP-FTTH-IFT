@@ -1,0 +1,21 @@
+[Unit]
+Description=COIN FTTO DHCP controller
+After=network-online.target @KEA_CTRL_UNIT@ @KEA4_UNIT@ @KEA6_UNIT@
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/coin-dhcp/environment
+WorkingDirectory=/opt/coin-dhcp
+ExecStart=/opt/coin-dhcp/.venv/bin/uvicorn coin_dhcp.api:app --host ${COIN_API_BIND} --port ${COIN_API_PORT}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/coin-dhcp /var/lib/kea /run
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

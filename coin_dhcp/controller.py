@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+class ControllerError(Exception):
+    def __init__(self, message: str, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class Controller:
+    def __init__(self, parent_iface: str, state_file: Path, kea_url: str):
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
+            raise ValueError("Invalid FTTO_PARENT_IFACE")
+        self.parent_iface = parent_iface
+        self.state_file = state_file
+        self.kea_url = kea_url
+        self.lock = threading.RLock()
+        self.services: dict[str, dict[str, Any]] = self._load_state()
+
+    @classmethod
+    def from_env(cls) -> "Controller":
+        parent = os.getenv("FTTO_PARENT_IFACE", "")
+        if not parent:
+            # Keep imports and /healthz usable while making mutations fail closed.
+            parent = "UNCONFIGURED"
+        return cls(parent, Path(os.getenv("COIN_STATE_FILE", "/var/lib/coin-dhcp/services.json")),
+                   os.getenv("KEA_CONTROL_URL", "http://127.0.0.1:8000/"))
+
+    def _load_state(self) -> dict[str, dict[str, Any]]:
+        try:
+            data = json.loads(self.state_file.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("state root must be an object")
+            return data
+        except FileNotFoundError:
+            return {}
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise RuntimeError(f"Invalid state file {self.state_file}: {exc}") from exc
+
+    def upsert(self, service_id: str, raw: dict[str, Any]) -> dict[str, object]:
+        with self.lock:
+            if self.parent_iface == "UNCONFIGURED":
+                raise ControllerError("FTTO_PARENT_IFACE is not configured", 503)
+            assignment = self._validate(service_id, raw)
+            old = self.services.get(service_id)
+            candidate = {**self.services, service_id: assignment}
+            self._assert_unique(candidate)
+            try:
+                self._ensure_vlan(assignment["vlan"])
+                self._apply_kea(candidate)
+                self._save(candidate)
+            except Exception as exc:
+                # If config-set succeeded but state persistence failed, restore the previous view.
+                try:
+                    self._apply_kea(self.services)
+                except Exception:
+                    pass
+                if old is None:
+                    self._remove_vlan_if_unused(assignment["vlan"], self.services)
+                if isinstance(exc, ControllerError):
+                    raise
+                raise ControllerError(f"Failed to apply assignment: {exc}", 502) from exc
+            self.services = candidate
+            if old and old["vlan"] != assignment["vlan"]:
+                self._remove_vlan_if_unused(old["vlan"], candidate)
+            return {"service_id": service_id, **assignment, "interface": self._ifname(assignment["vlan"]),
+                    "status": "applied"}
+
+    def reconcile(self) -> None:
+        """Restore Linux VLANs and Kea's in-memory config from persistent COIN state."""
+        with self.lock:
+            if self.parent_iface == "UNCONFIGURED":
+                raise RuntimeError("FTTO_PARENT_IFACE is not configured")
+            for vlan in sorted({s["vlan"] for s in self.services.values()}):
+                self._ensure_vlan(vlan)
+            self._apply_kea(self.services)
+
+    def delete(self, service_id: str) -> None:
+        with self.lock:
+            if service_id not in self.services:
+                raise ControllerError("Unknown service", 404)
+            old = self.services[service_id]
+            candidate = {key: value for key, value in self.services.items() if key != service_id}
+            try:
+                self._apply_kea(candidate)
+                self._save(candidate)
+            except Exception as exc:
+                try:
+                    self._apply_kea(self.services)
+                except Exception:
+                    pass
+                raise ControllerError(f"Failed to remove assignment: {exc}", 502) from exc
+            self.services = candidate
+            self._remove_vlan_if_unused(old["vlan"], candidate)
+
+    def _validate(self, service_id: str, raw: dict[str, Any]) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", service_id):
+            raise ControllerError("service_id contains unsupported characters")
+        try:
+            v4 = ipaddress.ip_interface(raw["ipv4"])
+            v6 = ipaddress.ip_network(raw["ipv6_prefix"], strict=True)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ControllerError(f"Invalid address or prefix: {exc}") from exc
+        if v4.version != 4 or v4.network.prefixlen != 32:
+            raise ControllerError("ipv4 must be an IPv4 address with /32")
+        if v6.version != 6 or v6.prefixlen != 64:
+            raise ControllerError("ipv6_prefix must be an IPv6 /64")
+        vlan = raw["vlan"]
+        return {"vlan": vlan, "ipv4": str(v4), "ipv6_prefix": str(v6)}
+
+    @staticmethod
+    def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
+        for field in ("vlan", "ipv4", "ipv6_prefix"):
+            values = [item[field] for item in services.values()]
+            if len(values) != len(set(values)):
+                raise ControllerError(f"Each service must have a unique {field}", 409)
+
+    def _ifname(self, vlan: int) -> str:
+        return f"{self.parent_iface}.{vlan}"
+
+    def _run_ip(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["ip", *args], check=check, text=True, capture_output=True)
+
+    def _ensure_vlan(self, vlan: int) -> None:
+        name = self._ifname(vlan)
+        probe = self._run_ip("link", "show", "dev", name, check=False)
+        if probe.returncode:
+            self._run_ip("link", "add", "link", self.parent_iface, "name", name, "type", "vlan", "id", str(vlan))
+        self._run_ip("link", "set", "dev", name, "up")
+
+    def _remove_vlan_if_unused(self, vlan: int, services: dict[str, dict[str, Any]]) -> None:
+        if any(s["vlan"] == vlan for s in services.values()):
+            return
+        self._run_ip("link", "delete", "dev", self._ifname(vlan), check=False)
+
+    def _kea_configs(self, services: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+        interfaces = sorted({self._ifname(s["vlan"]) for s in services.values()})
+        dhcp4 = {
+            "interfaces-config": {"interfaces": interfaces},
+            "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
+            "lease-database": {"type": "memfile", "persist": True, "name": "/var/lib/kea/kea-leases4.csv"},
+            "valid-lifetime": 3600,
+            "renew-timer": 900,
+            "rebind-timer": 1800,
+            "subnet4": [{
+                "id": self._subnet_id(sid, s), "subnet": s["ipv4"],
+                "interface": self._ifname(s["vlan"]),
+                "pools": [{"pool": s["ipv4"]}],
+                "option-data": [{"name": "subnet-mask", "data": "255.255.255.255"}],
+            } for sid, s in sorted(services.items())],
+            "loggers": [{"name": "kea-dhcp4", "output-options": [{"output": "stdout"}],
+                         "severity": "INFO"}],
+        }
+        dhcp6 = {
+            "interfaces-config": {"interfaces": interfaces},
+            "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea6-ctrl-socket"},
+            "lease-database": {"type": "memfile", "persist": True, "name": "/var/lib/kea/kea-leases6.csv"},
+            "preferred-lifetime": 1800,
+            "valid-lifetime": 3600,
+            "renew-timer": 900,
+            "rebind-timer": 1800,
+            "subnet6": [{
+                "id": self._subnet_id(sid, s), "subnet": s["ipv6_prefix"],
+                # DHCPv6-PD-only links have no global address from the delegated prefix.
+                # Explicit interface selection binds this scope to the delivery VLAN.
+                "interface": self._ifname(s["vlan"]),
+                "pd-pools": [{"prefix": s["ipv6_prefix"], "prefix-len": 64, "delegated-len": 64}],
+            } for sid, s in sorted(services.items())],
+            "loggers": [{"name": "kea-dhcp6", "output-options": [{"output": "stdout"}],
+                         "severity": "INFO"}],
+        }
+        return dhcp4, dhcp6
+
+    @staticmethod
+    def _subnet_id(service_id: str, service: dict[str, Any]) -> int:
+        # Stable, positive 31-bit ID; collisions are checked before applying.
+        import hashlib
+        digest = hashlib.sha256(f"{service_id}:{service['vlan']}".encode()).digest()
+        return int.from_bytes(digest[:4], "big") & 0x7fffffff or 1
+
+    def _apply_kea(self, services: dict[str, dict[str, Any]]) -> None:
+        cfg4, cfg6 = self._kea_configs(services)
+        ids = [self._subnet_id(k, v) for k, v in services.items()]
+        if len(ids) != len(set(ids)):
+            raise ControllerError("Kea subnet ID collision", 409)
+        for service, config in (("dhcp4", {"Dhcp4": cfg4}), ("dhcp6", {"Dhcp6": cfg6})):
+            payload = json.dumps({"command": "config-set", "service": [service], "arguments": config}).encode()
+            request = urllib.request.Request(self.kea_url, payload, {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=5) as response:
+                    result = json.loads(response.read())
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+                raise ControllerError(f"Kea {service} control request failed: {exc}", 502) from exc
+            if not isinstance(result, list) or not result or result[0].get("result") != 0:
+                raise ControllerError(f"Kea {service} rejected config: {result}", 502)
+
+    def _save(self, data: dict[str, dict[str, Any]]) -> None:
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix="services-", suffix=".json", dir=self.state_file.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_name, self.state_file)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
