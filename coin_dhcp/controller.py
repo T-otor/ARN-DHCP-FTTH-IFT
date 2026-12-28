@@ -339,10 +339,11 @@ class Controller:
     def _kea_configs(self, services: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
         interfaces = sorted({self._ifname(s["vlan"]) for s in services.values()})
         # Kea's raw sockets need an explicit address when an interface has
-        # multiple IPv4 addresses. Bind DHCPv4 to the service gateway address,
-        # which also lets Kea select the shared customer subnet on each VLAN.
+        # multiple IPv4 addresses. Bind each VLAN to its unique 169.254/32
+        # transport address; the customer gateway may be duplicated across VLANs.
         interfaces4 = sorted({
-            f"{self._ifname(s['vlan'])}/{s['ipv4_gateway']}" for s in services.values()
+            f"{self._ifname(s['vlan'])}/{self._vlan_server_address(s['vlan'])}"
+            for s in services.values()
         })
         if self.dhcp4_server_identifier:
             dhcp4_server_option = [{
