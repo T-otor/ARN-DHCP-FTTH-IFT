@@ -83,6 +83,23 @@ def released(config: dict[str, str]) -> None:
         call_api(config, prefix, None)
 
 
+def renewed(config: dict[str, str]) -> None:
+    """Refresh a delegated route when Kea renews or rebinds an IA_PD."""
+    remote = os.environ.get("QUERY6_REMOTE_ADDR", "")
+    try:
+        remote_ip = ipaddress.ip_address(remote)
+    except ValueError:
+        return
+    if remote_ip.version != 6 or not remote_ip.is_link_local:
+        return
+    prefix = prefix_from_fields(
+        os.environ.get("LEASE6_ADDRESS", ""),
+        os.environ.get("LEASE6_PREFIX_LEN", ""),
+    )
+    if prefix:
+        call_api(config, prefix, str(remote_ip))
+
+
 def main() -> int:
     if len(sys.argv) != 2:
         return 2
@@ -94,6 +111,8 @@ def main() -> int:
     hook = sys.argv[1]
     if hook == "leases6_committed":
         committed(config)
+    elif hook in {"lease6_renew", "lease6_rebind"}:
+        renewed(config)
     elif hook in {"lease6_release", "lease6_expire", "lease6_decline"}:
         released(config)
     return 0
