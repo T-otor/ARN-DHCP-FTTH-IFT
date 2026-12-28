@@ -123,6 +123,10 @@ done
 install -m 0644 "$SCRIPT_DIR/deploy/kea-dhcp4.conf" /etc/kea/kea-dhcp4.conf
 install -m 0644 "$SCRIPT_DIR/deploy/kea-dhcp6.conf" /etc/kea/kea-dhcp6.conf
 install -m 0644 "$SCRIPT_DIR/deploy/kea-ctrl-agent.conf" /etc/kea/kea-ctrl-agent.conf
+backup_config /etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf
+install -m 0644 "$SCRIPT_DIR/deploy/90-coin-dhcp-ipv6-forwarding.conf" \
+  /etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf
+sysctl -w net.ipv6.conf.all.forwarding=1
 
 KEA_API_PASSWORD="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 KEA_CTRL_USER="$(systemctl show "$KEA_CTRL_UNIT" -p User --value)"

@@ -55,6 +55,7 @@ restore_config() {
 restore_config /etc/kea/kea-dhcp4.conf
 restore_config /etc/kea/kea-dhcp6.conf
 restore_config /etc/kea/kea-ctrl-agent.conf
+restore_config /etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf
 rm -f /etc/kea/kea-api-password
 
 for unit in "$KEA4_UNIT" "$KEA6_UNIT"; do

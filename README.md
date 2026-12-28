@@ -6,7 +6,8 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 
 - Kea DHCPv4 et DHCPv6 sont les moteurs DHCP. Chaque VLAN a un scope propre.
 - L'IPv4 est une adresse client avec son préfixe (par exemple `45.8.205.250/29`). Le DHCP ne distribue que cette adresse et annonce le masque et la gateway. La gateway fournie (par exemple `45.8.205.254`) est également configurée sur l'interface VLAN du serveur ; l'adresse technique `169.254.x.y/32` de Kea reste présente. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
-- Le `/56` reçu de COIN est délégué en DHCPv6-PD (IA_PD) au routeur qui le demande sur le VLAN. Il faut configurer le routeur client pour demander un préfixe et l'annoncer sur son LAN. DHCPv6-PD ne transmet pas de gateway IPv6 par l'option routeur DHCPv6 ; la route par défaut IPv6 est annoncée par Router Advertisement.
+- Le `/56` reçu de COIN est attribué au routeur client en DHCPv6-PD (IA_PD) sur le VLAN : Kea propose uniquement ce préfixe, avec une longueur déléguée de `/56`. Le routeur client doit être configuré comme client DHCPv6-PD, puis annoncer sur ses LAN les sous-réseaux qu'il découpe dans ce `/56`. La délégation de préfixe remplace l'attribution du préfixe par Router Advertisement ; elle ne remplace pas les Router Advertisements eux-mêmes. DHCPv6 ne fournit pas de route par défaut : le routeur d'accès doit continuer à annoncer la route par défaut IPv6 sur le VLAN, et le routeur client doit écouter ces annonces.
+- Le forwarding IPv6 Linux est activé par l'installateur et persiste dans `/etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf`. Pour installer aussi la route de retour vers un routeur client, fournir son adresse link-local WAN dans `ipv6_next_hop` ; le contrôleur ajoute la route `/56` dans Linux et la restaure au démarrage. BIRD doit ensuite annoncer l'agrégat/préfixe selon sa configuration existante.
 - Le serveur écoute les interfaces VLAN locales, pas un relais. L'interface parente est le trunk FTTO.
 - Le contrôleur donne à chaque interface VLAN une IPv4 serveur `169.254.x.y/32` déterministe et distincte de l'adresse client. Elle permet à Kea d'ouvrir son socket DHCPv4 et n'est pas distribuée au client.
 - L'installateur prend l'IPv4 globale de `lo` comme identifiant serveur DHCPv4 si elle existe. Cette adresse est distincte du `/32` client et doit être joignable par le client pour ses renouvellements.
@@ -14,6 +15,8 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 - Chaque bail DHCPv4 annonce systématiquement les DNS `89.234.141.66` et `185.233.100.100`, ainsi que les serveurs NTP IPv4 anycast de Cloudflare. Chaque réponse DHCPv6 annonce les DNS `2a00:5881:8100:1000::3` et `2a0c:e300::100`, et les adresses NTP IPv6 de Cloudflare via l'option SNTP prise en charge par Kea 2.6.
 
 Le service d'API et les démons Kea tournent sur l'hôte Linux. Le contrôleur a besoin des droits root pour créer les VLAN et du socket Kea Control Agent local. Garder l'API derrière le réseau de gestion / un reverse proxy TLS.
+
+Sur le routeur client, activer DHCPv6-PD sur l'interface WAN/VLAN et demander un préfixe `/56` (IA_PD). Désactiver l'attribution WAN d'un préfixe par SLAAC/RA si elle était utilisée pour obtenir ce `/56`. Garder l'écoute des RA sur le WAN afin d'apprendre la route par défaut, puis configurer l'annonce des préfixes délégués sur les interfaces LAN. Les noms exacts des options varient selon le constructeur.
 
 ## Installation rapide (Debian/Ubuntu)
 
@@ -46,11 +49,12 @@ Le script arrête et retire `coin-dhcp.service`, supprime l'application, ses sec
   "vlan": 210,
   "ipv4": "45.8.205.250/29",
   "ipv4_gateway": "45.8.205.254",
-  "ipv6_prefix": "2001:db8:1200::/56"
+  "ipv6_prefix": "2001:db8:1200::/56",
+  "ipv6_next_hop": "fe80::1"
 }
 ```
 
-`DELETE /v1/services/{service_id}` retire le service. Les VLAN et préfixes sont uniques. Le contrôleur valide l'adresse IPv4 et son préfixe (de `/1` à `/30`), la gateway IPv4 dans ce même sous-réseau, ainsi qu'un préfixe IPv6 `/56`; BIRD annonce/redistribue les routes selon sa configuration.
+`ipv6_next_hop` est l'adresse link-local WAN du routeur client sur le VLAN ; elle est optionnelle pour les anciens déploiements, mais requise pour que le contrôleur installe automatiquement la route de retour. `DELETE /v1/services/{service_id}` retire le service et sa route IPv6 gérée. Les VLAN et préfixes sont uniques. Le contrôleur valide l'adresse IPv4 et son préfixe (de `/1` à `/30`), la gateway IPv4 dans ce même sous-réseau, le préfixe IPv6 `/56` et, si fourni, le next-hop IPv6 link-local. BIRD annonce/redistribue les préfixes selon sa configuration.
 
 Exemple :
 
@@ -58,7 +62,7 @@ Exemple :
 curl -X PUT http://127.0.0.1:8080/v1/services/client-123 \
   -H 'Authorization: Bearer secret-long-et-aleatoire' \
   -H 'Content-Type: application/json' \
-  -d '{"vlan":210,"ipv4":"45.8.205.250/29","ipv4_gateway":"45.8.205.254","ipv6_prefix":"2001:db8:1200::/56"}'
+  -d '{"vlan":210,"ipv4":"45.8.205.250/29","ipv4_gateway":"45.8.205.254","ipv6_prefix":"2001:db8:1200::/56","ipv6_next_hop":"fe80::1"}'
 ```
 
 Les erreurs de validation ou de configuration sont renvoyées en HTTP 4xx/5xx. L'état est stocké dans un fichier JSON atomique et rechargé au démarrage. En cas d'échec Kea, l'opération est annulée côté état ; vérifier les journaux Kea et du contrôleur avant de retenter.

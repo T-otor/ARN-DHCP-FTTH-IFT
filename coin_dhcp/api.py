@@ -16,6 +16,7 @@ class Assignment(BaseModel):
     ipv4: str
     ipv4_gateway: str
     ipv6_prefix: str
+    ipv6_next_hop: str | None = None
 
 
 controller = Controller.from_env()

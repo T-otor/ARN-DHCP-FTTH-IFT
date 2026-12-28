@@ -102,9 +102,18 @@ class Controller:
             self._assert_unique(candidate)
             try:
                 self._ensure_vlan(assignment["vlan"], assignment)
+                self._apply_ipv6_route(assignment)
                 self._apply_kea_with_interface_refresh(candidate)
                 self._save(candidate)
             except Exception as exc:
+                try:
+                    if (assignment.get("ipv6_next_hop") and
+                            (not old or old["ipv6_prefix"] != assignment["ipv6_prefix"])):
+                        self._remove_ipv6_route(assignment)
+                    if old and old.get("ipv6_next_hop"):
+                        self._apply_ipv6_route(old)
+                except Exception:
+                    pass
                 # If config-set succeeded but state persistence failed, restore the previous view.
                 try:
                     self._apply_kea(self.services)
@@ -124,6 +133,10 @@ class Controller:
             self.services = candidate
             if old and old["vlan"] != assignment["vlan"]:
                 self._remove_vlan_if_unused(old["vlan"], candidate)
+            if (old and old.get("ipv6_next_hop") and
+                    (old["ipv6_prefix"] != assignment["ipv6_prefix"] or
+                     not assignment.get("ipv6_next_hop"))):
+                self._remove_ipv6_route(old)
             elif old and (old["ipv4_gateway"] != assignment["ipv4_gateway"] or
                           ipaddress.ip_interface(old["ipv4"]).network.prefixlen !=
                           ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen):
@@ -138,6 +151,7 @@ class Controller:
                 raise RuntimeError("FTTO_PARENT_IFACE is not configured")
             for assignment in self.services.values():
                 self._ensure_vlan(assignment["vlan"], assignment)
+                self._apply_ipv6_route(assignment)
             self._apply_kea_with_interface_refresh(self.services)
 
     def delete(self, service_id: str) -> None:
@@ -156,6 +170,8 @@ class Controller:
                     pass
                 raise ControllerError(f"Failed to remove assignment: {exc}", 502) from exc
             self.services = candidate
+            if old.get("ipv6_next_hop"):
+                self._remove_ipv6_route(old)
             self._remove_vlan_if_unused(old["vlan"], candidate)
 
     def _validate(self, service_id: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -175,9 +191,18 @@ class Controller:
             raise ControllerError("ipv4 must be a usable host address, not the network or broadcast address")
         if v6.version != 6 or v6.prefixlen != 56:
             raise ControllerError("ipv6_prefix must be an IPv6 /56")
+        ipv6_next_hop = raw.get("ipv6_next_hop")
+        if ipv6_next_hop is not None:
+            try:
+                ipv6_next_hop = ipaddress.ip_address(ipv6_next_hop)
+            except (ValueError, TypeError) as exc:
+                raise ControllerError(f"Invalid IPv6 next hop: {exc}") from exc
+            if ipv6_next_hop.version != 6 or not ipv6_next_hop.is_link_local:
+                raise ControllerError("ipv6_next_hop must be an IPv6 link-local address")
         vlan = raw["vlan"]
         return {"vlan": vlan, "ipv4": str(v4), "ipv4_gateway": str(v4_gateway),
-                "ipv6_prefix": str(v6)}
+                "ipv6_prefix": str(v6),
+                "ipv6_next_hop": str(ipv6_next_hop) if ipv6_next_hop else None}
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
@@ -222,6 +247,17 @@ class Controller:
         prefixlen = ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen
         self._run_ip("address", "del", f"{assignment['ipv4_gateway']}/{prefixlen}",
                      "dev", self._ifname(vlan), check=False)
+
+    def _apply_ipv6_route(self, assignment: dict[str, Any]) -> None:
+        next_hop = assignment.get("ipv6_next_hop")
+        if not next_hop:
+            return
+        self._run_ip("-6", "route", "replace", assignment["ipv6_prefix"],
+                     "via", next_hop, "dev", self._ifname(assignment["vlan"]))
+
+    def _remove_ipv6_route(self, assignment: dict[str, Any]) -> None:
+        self._run_ip("-6", "route", "del", assignment["ipv6_prefix"],
+                     "dev", self._ifname(assignment["vlan"]), check=False)
 
     @staticmethod
     def _vlan_server_address(vlan: int) -> str:
