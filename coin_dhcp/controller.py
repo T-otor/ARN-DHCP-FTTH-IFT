@@ -242,6 +242,24 @@ class Controller:
             self._run_ip("address", "replace", f"{assignment['ipv4_gateway']}/{prefixlen}",
                          "dev", name, "scope", "link")
         self._run_ip("link", "set", "dev", name, "up")
+        self._wait_for_ipv6_link_local(name)
+
+    def _wait_for_ipv6_link_local(self, interface: str, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            result = self._run_ip("-6", "-o", "address", "show", "dev", interface,
+                                  "scope", "link", check=False)
+            addresses = result.stdout
+            if "dadfailed" in addresses:
+                raise ControllerError(
+                    f"IPv6 link-local address on {interface} failed duplicate-address detection", 502
+                )
+            if "inet6 fe80:" in addresses and "tentative" not in addresses:
+                return
+            time.sleep(0.1)
+        raise ControllerError(
+            f"IPv6 link-local address on {interface} was not ready after {timeout:g} seconds", 502
+        )
 
     def _remove_vlan_gateway(self, vlan: int, assignment: dict[str, Any]) -> None:
         prefixlen = ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen
