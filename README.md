@@ -27,6 +27,16 @@ Le script demande le nom de l'interface trunk si `FTTO_PARENT_IFACE` n'est pas d
 
 Par défaut l'API écoute sur `127.0.0.1:8080`. Pour que COIN l'appelle à distance, la publier derrière un reverse proxy TLS et définir `COIN_API_BIND` dans `/etc/coin-dhcp/environment` selon ce montage. Le Control Agent Kea reste local sur `127.0.0.1:8000`, protégé par Basic Auth avec un secret généré par l'installateur. Si Kea ne connaît pas encore une nouvelle interface VLAN, le contrôleur redémarre DHCPv4/v6 une fois pour les lui faire découvrir, puis réapplique les livraisons existantes ; cela entraîne une brève interruption du traitement DHCP.
 
+## Désinstallation
+
+Depuis la copie du dépôt, lancer le script puis confirmer la suppression :
+
+```sh
+sudo bash ./uninstall.sh
+```
+
+Le script arrête et retire `coin-dhcp.service`, supprime l'application, ses secrets et son état, puis restaure les configurations Kea sauvegardées par l'installateur (ou retire les fichiers de configuration générés s'il n'y avait pas de sauvegarde). Il redémarre les services Kea concernés. Les paquets Kea/Python et les interfaces VLAN sont conservés, car ils peuvent être partagés avec d'autres services.
+
 ## API COIN
 
 `PUT /v1/services/{service_id}` crée ou met à jour une livraison. En-tête requis : `Authorization: Bearer <COIN_API_TOKEN>`.
