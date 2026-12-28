@@ -351,15 +351,20 @@ class Controller:
             }]
         else:
             dhcp4_server_option = []
-        subnet4_by_network: dict[str, dict[str, Any]] = {}
+        subnet4 = []
         client_classes = []
         for sid, service in sorted(services.items()):
-            network = str(ipaddress.ip_interface(service["ipv4"]).network)
-            subnet = subnet4_by_network.setdefault(network, {
-                # Preserve the old per-service subnet ID for the first service
-                # in a network, keeping existing leases associated where possible.
+            interface = self._ifname(service["vlan"])
+            service_address = ipaddress.ip_interface(service["ipv4"])
+            network = service_address.network
+            # Kea needs an explicit interface-to-subnet association when the
+            # DHCP socket is bound to the distinct 169.254 transport address.
+            # Keep each service's host bits in the subnet string so Kea can
+            # distinguish identical prefixes on separate VLAN interfaces.
+            subnet = {
                 "id": self._subnet_id(sid, service),
-                "subnet": network,
+                "subnet": str(service_address),
+                "interface": interface,
                 "option-data": [
                     {"name": "subnet-mask", "data": str(ipaddress.ip_network(network).netmask)},
                     *dhcp4_server_option,
@@ -369,18 +374,18 @@ class Controller:
                      "always-send": True},
                 ],
                 "pools": [],
-            })
+            }
             client_class = f"coin_vlan_{service['vlan']}"
             client_classes.append({
                 "name": client_class,
-                "test": f"pkt.iface == '{self._ifname(service['vlan'])}'",
+                "test": f"pkt.iface == '{interface}'",
             })
             subnet["pools"].append({
-                "pool": f"{ipaddress.ip_interface(service['ipv4']).ip} - "
-                        f"{ipaddress.ip_interface(service['ipv4']).ip}",
+                "pool": f"{service_address.ip} - {service_address.ip}",
                 "client-class": client_class,
                 "option-data": [{"name": "routers", "data": service["ipv4_gateway"]}],
             })
+            subnet4.append(subnet)
         dhcp4 = {
             "interfaces-config": {"interfaces": interfaces4},
             "client-classes": client_classes,
@@ -389,7 +394,7 @@ class Controller:
             "valid-lifetime": 3600,
             "renew-timer": 900,
             "rebind-timer": 1800,
-            "subnet4": list(subnet4_by_network.values()),
+            "subnet4": subnet4,
             "loggers": [{"name": "kea-dhcp4", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
         }
