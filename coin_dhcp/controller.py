@@ -366,7 +366,7 @@ class Controller:
             client_class = f"coin_vlan_{service['vlan']}"
             client_classes.append({
                 "name": client_class,
-                "test": f'pkt.iface == "{self._ifname(service["vlan"])}"',
+                "test": f"pkt.iface == '{self._ifname(service['vlan'])}'",
             })
             subnet["pools"].append({
                 "pool": f"{ipaddress.ip_interface(service['ipv4']).ip} - "
