@@ -234,7 +234,12 @@ class Controller:
                 "id": self._subnet_id(sid, s),
                 "subnet": str(ipaddress.ip_interface(s["ipv4"]).network),
                 "interface": self._ifname(s["vlan"]),
-                "pools": [{"pool": str(ipaddress.ip_interface(s["ipv4"]).ip)}],
+                # Kea accepts pools as an address range or a CIDR, not a bare host.
+                # Use a one-address range so only the assigned customer IP is offered.
+                "pools": [{"pool": (
+                    f"{ipaddress.ip_interface(s['ipv4']).ip} - "
+                    f"{ipaddress.ip_interface(s['ipv4']).ip}"
+                )}],
                 "option-data": [
                     {"name": "subnet-mask", "data": str(ipaddress.ip_interface(s["ipv4"]).network.netmask)},
                     {"name": "routers", "data": s["ipv4_gateway"]},
