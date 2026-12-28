@@ -254,7 +254,10 @@ class Controller:
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
-        for field in ("vlan", "ipv4_gateway", "ipv6_prefix"):
+        # A gateway address can be reused on separate VLAN interfaces. Linux
+        # keeps those addresses scoped to their interface, so only VLANs and
+        # delegated IPv6 prefixes need to be unique here.
+        for field in ("vlan", "ipv6_prefix"):
             values = [item[field] for item in services.values()]
             if len(values) != len(set(values)):
                 raise ControllerError(f"Each service must have a unique {field}", 409)
