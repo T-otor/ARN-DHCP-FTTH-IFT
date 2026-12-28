@@ -162,6 +162,39 @@ chmod 0640 /etc/kea/kea-api-password
 cp -a "$SCRIPT_DIR/coin_dhcp" /opt/coin-dhcp/
 install -m 0755 "$SCRIPT_DIR/coin_dhcp/kea_route_hook.py" \
   /usr/share/kea/scripts/coin-dhcp-route-hook.py
+
+# Debian and Ubuntu confine Kea with AppArmor. Permit this one hook script to
+# run under the existing Kea profile, and grant only the Python, config-file,
+# local HTTP and syslog access it needs.
+KEA6_APPARMOR_PROFILE=/etc/apparmor.d/usr.sbin.kea-dhcp6
+KEA6_APPARMOR_LOCAL=/etc/apparmor.d/local/usr.sbin.kea-dhcp6
+if [[ -f "$KEA6_APPARMOR_PROFILE" ]]; then
+  if ! grep -Eq '^[[:space:]]*#include.*<local/usr\.sbin\.kea-dhcp6>' \
+      "$KEA6_APPARMOR_PROFILE"; then
+    echo "Le profil AppArmor Kea existe sans include local attendu : $KEA6_APPARMOR_PROFILE" >&2
+    echo "Ajoute #include <local/usr.sbin.kea-dhcp6> au profil, puis relance l'installation." >&2
+    exit 1
+  fi
+  install -d -m 0755 /etc/apparmor.d/local
+  if ! grep -q '^# BEGIN coin-dhcp run_script$' "$KEA6_APPARMOR_LOCAL" 2>/dev/null; then
+    cat >> "$KEA6_APPARMOR_LOCAL" <<'EOF'
+# BEGIN coin-dhcp run_script
+/usr/share/kea/scripts/coin-dhcp-route-hook.py rix,
+/usr/bin/python3 ix,
+#include <abstractions/python>
+/etc/kea/coin-dhcp-route-hook.json r,
+/dev/log w,
+network inet stream,
+network unix dgram,
+# END coin-dhcp run_script
+EOF
+  fi
+  if ! command -v apparmor_parser >/dev/null 2>&1; then
+    echo "apparmor_parser introuvable; impossible de recharger le profil Kea." >&2
+    exit 1
+  fi
+  apparmor_parser -r "$KEA6_APPARMOR_PROFILE"
+fi
 install -m 0644 "$SCRIPT_DIR/pyproject.toml" /opt/coin-dhcp/pyproject.toml
 python3 -m venv /opt/coin-dhcp/.venv
 /opt/coin-dhcp/.venv/bin/pip install --upgrade pip

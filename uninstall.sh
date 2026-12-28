@@ -70,6 +70,15 @@ elif systemctl cat isc-kea-ctrl-agent.service >/dev/null 2>&1; then
 fi
 
 rm -f /usr/share/kea/scripts/coin-dhcp-route-hook.py
+KEA6_APPARMOR_PROFILE=/etc/apparmor.d/usr.sbin.kea-dhcp6
+KEA6_APPARMOR_LOCAL=/etc/apparmor.d/local/usr.sbin.kea-dhcp6
+if [[ -f "$KEA6_APPARMOR_LOCAL" ]]; then
+  sed -i '/^# BEGIN coin-dhcp run_script$/,/^# END coin-dhcp run_script$/d' \
+    "$KEA6_APPARMOR_LOCAL"
+fi
+if [[ -f "$KEA6_APPARMOR_PROFILE" ]] && command -v apparmor_parser >/dev/null 2>&1; then
+  apparmor_parser -r "$KEA6_APPARMOR_PROFILE"
+fi
 rm -rf /etc/coin-dhcp /var/lib/coin-dhcp /opt/coin-dhcp
 echo
 echo "Désinstallation de coin-dhcp terminée."
