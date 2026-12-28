@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Forward Kea IA_PD lease changes to the privileged COIN controller."""
 
 from __future__ import annotations
