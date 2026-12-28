@@ -338,6 +338,12 @@ class Controller:
 
     def _kea_configs(self, services: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
         interfaces = sorted({self._ifname(s["vlan"]) for s in services.values()})
+        # Kea's raw sockets need an explicit address when an interface has
+        # multiple IPv4 addresses. Bind DHCPv4 to the service gateway address,
+        # which also lets Kea select the shared customer subnet on each VLAN.
+        interfaces4 = sorted({
+            f"{self._ifname(s['vlan'])}/{s['ipv4_gateway']}" for s in services.values()
+        })
         if self.dhcp4_server_identifier:
             dhcp4_server_option = [{
                 "name": "dhcp-server-identifier", "data": self.dhcp4_server_identifier
@@ -375,7 +381,7 @@ class Controller:
                 "option-data": [{"name": "routers", "data": service["ipv4_gateway"]}],
             })
         dhcp4 = {
-            "interfaces-config": {"interfaces": interfaces},
+            "interfaces-config": {"interfaces": interfaces4},
             "client-classes": client_classes,
             "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
             "lease-database": {"type": "memfile", "persist": True, "name": "/var/lib/kea/kea-leases4.csv"},
