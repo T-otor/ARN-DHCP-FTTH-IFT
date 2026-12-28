@@ -12,6 +12,14 @@ if [[ ! -f "$SCRIPT_DIR/pyproject.toml" || ! -d "$SCRIPT_DIR/coin_dhcp" ]]; then
   exit 1
 fi
 
+existing_env_value() {
+  local key=$1
+  if [[ -r /etc/coin-dhcp/environment ]]; then
+    awk -F= -v wanted="$key" '$1 == wanted { sub(/^[^=]*=/, ""); print; exit }' \
+      /etc/coin-dhcp/environment
+  fi
+}
+
 if [[ ! -r /etc/os-release ]]; then
   echo "Distribution Linux non reconnue (fichier /etc/os-release absent)." >&2
   exit 1
@@ -26,7 +34,7 @@ fi
 command -v apt-get >/dev/null || { echo "apt-get est introuvable." >&2; exit 1; }
 command -v systemctl >/dev/null || { echo "systemd est requis." >&2; exit 1; }
 
-PARENT_IFACE=${FTTO_PARENT_IFACE:-}
+PARENT_IFACE=${FTTO_PARENT_IFACE:-$(existing_env_value FTTO_PARENT_IFACE)}
 if [[ -z "$PARENT_IFACE" ]]; then
   echo "Interfaces réseau disponibles :"
   ip -br link | sed '/^lo[[:space:]]/d'
@@ -45,7 +53,7 @@ if ! ip link show dev "$PARENT_IFACE" >/dev/null 2>&1; then
   exit 1
 fi
 
-TOKEN=${COIN_API_TOKEN:-}
+TOKEN=${COIN_API_TOKEN:-$(existing_env_value COIN_API_TOKEN)}
 if [[ -z "$TOKEN" ]]; then
   TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 fi
@@ -53,8 +61,10 @@ if [[ ! "$TOKEN" =~ ^[A-Za-z0-9._~-]{32,}$ ]]; then
   echo "COIN_API_TOKEN doit avoir au moins 32 caractères alphanumériques (ou . _ ~ -)." >&2
   exit 1
 fi
-API_BIND=${COIN_API_BIND:-127.0.0.1}
-API_PORT=${COIN_API_PORT:-8080}
+API_BIND=${COIN_API_BIND:-$(existing_env_value COIN_API_BIND)}
+API_PORT=${COIN_API_PORT:-$(existing_env_value COIN_API_PORT)}
+API_BIND=${API_BIND:-127.0.0.1}
+API_PORT=${API_PORT:-8080}
 if [[ ! "$API_BIND" =~ ^[A-Za-z0-9_.:-]+$ ]]; then
   echo "COIN_API_BIND doit être une adresse IP ou un nom d'hôte simple." >&2
   exit 1
@@ -63,7 +73,9 @@ if [[ ! "$API_PORT" =~ ^[0-9]{1,5}$ ]] || (( API_PORT < 1 || API_PORT > 65535 ))
   echo "COIN_API_PORT doit être compris entre 1 et 65535." >&2
   exit 1
 fi
+DHCP4_SERVER_IDENTIFIER=${DHCP4_SERVER_IDENTIFIER:-$(existing_env_value DHCP4_SERVER_IDENTIFIER)}
 DHCP4_SERVER_IDENTIFIER=${DHCP4_SERVER_IDENTIFIER:-$(ip -4 -o addr show dev lo scope global 2>/dev/null | awk 'NR == 1 { split($4, a, "/"); print a[1] }')}
+KEA_ROUTE_TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 
 echo "Installation des paquets Debian/Ubuntu..."
 # Prevent package post-install scripts from briefly starting Kea with default scopes.
@@ -107,9 +119,19 @@ KEA6_UNIT=$(find_unit kea-dhcp6-server.service isc-kea-dhcp6-server.service kea-
 KEA_CTRL_UNIT=$(find_unit kea-ctrl-agent.service isc-kea-ctrl-agent.service) || {
   echo "Unité systemd Kea Control Agent introuvable." >&2; exit 1;
 }
+KEA6_RUN_SCRIPT_LIBRARY=$(find /usr/lib /usr/local/lib -name libdhcp_run_script.so -print -quit 2>/dev/null || true)
+if [[ -z "$KEA6_RUN_SCRIPT_LIBRARY" ]]; then
+  echo "Hook Kea run_script introuvable (libdhcp_run_script.so)." >&2
+  exit 1
+fi
+KEA6_USER=$(systemctl show "$KEA6_UNIT" -p User --value)
+KEA6_GROUP=$(systemctl show "$KEA6_UNIT" -p Group --value)
+KEA6_USER=${KEA6_USER:-root}
+KEA6_GROUP=${KEA6_GROUP:-$(id -gn "$KEA6_USER")}
 
 install -d -m 0755 /etc/coin-dhcp /var/lib/coin-dhcp /opt/coin-dhcp
 install -d -m 0755 /var/lib/kea /run/kea
+install -d -m 0755 /usr/share/kea/scripts
 
 backup_config() {
   local target=$1
@@ -138,6 +160,8 @@ chown "$KEA_CTRL_USER:$KEA_CTRL_GROUP" /etc/kea/kea-api-password
 chmod 0640 /etc/kea/kea-api-password
 
 cp -a "$SCRIPT_DIR/coin_dhcp" /opt/coin-dhcp/
+install -m 0755 "$SCRIPT_DIR/coin_dhcp/kea_route_hook.py" \
+  /usr/share/kea/scripts/coin-dhcp-route-hook.py
 install -m 0644 "$SCRIPT_DIR/pyproject.toml" /opt/coin-dhcp/pyproject.toml
 python3 -m venv /opt/coin-dhcp/.venv
 /opt/coin-dhcp/.venv/bin/pip install --upgrade pip
@@ -153,9 +177,16 @@ COIN_API_BIND=$API_BIND
 COIN_API_PORT=$API_PORT
 KEA4_UNIT=$KEA4_UNIT
 KEA6_UNIT=$KEA6_UNIT
+KEA6_RUN_SCRIPT_LIBRARY=$KEA6_RUN_SCRIPT_LIBRARY
 DHCP4_SERVER_IDENTIFIER=$DHCP4_SERVER_IDENTIFIER
+KEA_ROUTE_TOKEN=$KEA_ROUTE_TOKEN
 EOF
 chmod 0600 /etc/coin-dhcp/environment
+cat > /etc/kea/coin-dhcp-route-hook.json <<EOF
+{"url":"http://127.0.0.1:$API_PORT/internal/dhcp6-route","token":"$KEA_ROUTE_TOKEN"}
+EOF
+chown root:"$KEA6_GROUP" /etc/kea/coin-dhcp-route-hook.json
+chmod 0640 /etc/kea/coin-dhcp-route-hook.json
 
 UNIT_TMP=$(mktemp)
 sed \

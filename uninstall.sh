@@ -56,7 +56,7 @@ restore_config /etc/kea/kea-dhcp4.conf
 restore_config /etc/kea/kea-dhcp6.conf
 restore_config /etc/kea/kea-ctrl-agent.conf
 restore_config /etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf
-rm -f /etc/kea/kea-api-password
+rm -f /etc/kea/kea-api-password /etc/kea/coin-dhcp-route-hook.json
 
 for unit in "$KEA4_UNIT" "$KEA6_UNIT"; do
   if [[ -n "$unit" && "$unit" =~ ^[A-Za-z0-9_.@:-]+\.service$ ]] && systemctl cat "$unit" >/dev/null 2>&1; then
@@ -69,6 +69,7 @@ elif systemctl cat isc-kea-ctrl-agent.service >/dev/null 2>&1; then
   systemctl restart isc-kea-ctrl-agent.service || echo "Attention : impossible de redémarrer isc-kea-ctrl-agent.service après restauration." >&2
 fi
 
+rm -f /usr/share/kea/scripts/coin-dhcp-route-hook.py
 rm -rf /etc/coin-dhcp /var/lib/coin-dhcp /opt/coin-dhcp
 echo
 echo "Désinstallation de coin-dhcp terminée."

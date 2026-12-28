@@ -16,7 +16,11 @@ class Assignment(BaseModel):
     ipv4: str
     ipv4_gateway: str
     ipv6_prefix: str
-    ipv6_next_hop: str | None = None
+
+
+class Dhcp6RouteEvent(BaseModel):
+    prefix: str
+    remote_address: str | None = None
 
 
 controller = Controller.from_env()
@@ -42,6 +46,20 @@ def authenticate(authorization: Annotated[str | None, Header()] = None) -> None:
 @app.get("/healthz")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/internal/dhcp6-route")
+def learn_dhcp6_route(event: Dhcp6RouteEvent,
+                      authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
+    expected = os.environ.get("KEA_ROUTE_TOKEN", "")
+    scheme, _, token = (authorization or "").partition(" ")
+    if not expected or scheme.lower() != "bearer" or not hmac.compare_digest(token, expected):
+        raise HTTPException(401, "Invalid route-hook token")
+    try:
+        controller.learn_dhcp6_next_hop(event.prefix, event.remote_address)
+        return {"status": "applied"}
+    except ControllerError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
 
 
 @app.put("/v1/services/{service_id}", dependencies=[Depends(authenticate)])

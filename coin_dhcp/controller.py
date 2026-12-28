@@ -33,8 +33,7 @@ class Controller:
     def __init__(self, parent_iface: str, state_file: Path, kea_url: str,
                  kea_user: str, kea_password_file: Path,
                  kea4_unit: str, kea6_unit: str,
-                 dhcp4_server_identifier: str | None,
-                 dhcp6_default_next_hop: str = "fe80::1"):
+                 dhcp4_server_identifier: str | None):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
             raise ValueError("Invalid FTTO_PARENT_IFACE")
         self.parent_iface = parent_iface
@@ -45,13 +44,7 @@ class Controller:
         self.kea4_unit = kea4_unit
         self.kea6_unit = kea6_unit
         self.dhcp4_server_identifier = dhcp4_server_identifier
-        try:
-            parsed_next_hop = ipaddress.ip_address(dhcp6_default_next_hop)
-        except ValueError as exc:
-            raise ValueError("DHCP6_DEFAULT_NEXT_HOP must be an IPv6 link-local address") from exc
-        if parsed_next_hop.version != 6 or not parsed_next_hop.is_link_local:
-            raise ValueError("DHCP6_DEFAULT_NEXT_HOP must be an IPv6 link-local address")
-        self.dhcp6_default_next_hop = str(parsed_next_hop)
+        self.kea6_run_script_library = os.getenv("KEA6_RUN_SCRIPT_LIBRARY", "")
         self.kea4_socket = Path(os.getenv("KEA4_CONTROL_SOCKET", "/run/kea/kea4-ctrl-socket"))
         self.kea6_socket = Path(os.getenv("KEA6_CONTROL_SOCKET", "/run/kea/kea6-ctrl-socket"))
         self.lock = threading.RLock()
@@ -87,14 +80,20 @@ class Controller:
                    os.getenv("KEA_CONTROL_USER", "coin-dhcp"),
                    Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")),
                    os.getenv("KEA4_UNIT", "kea-dhcp4-server.service"),
-                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"), server_id,
-                   os.getenv("DHCP6_DEFAULT_NEXT_HOP", "fe80::1"))
+                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"), server_id)
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         try:
             data = json.loads(self.state_file.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("state root must be an object")
+            for assignment in data.values():
+                if not isinstance(assignment, dict):
+                    raise ValueError("each state entry must be an object")
+                # Only routes learned from Kea are restored. Older experimental
+                # configurations may contain a manually supplied next hop.
+                if assignment.get("ipv6_next_hop_source") != "kea":
+                    assignment["ipv6_next_hop"] = None
             return data
         except FileNotFoundError:
             return {}
@@ -107,6 +106,11 @@ class Controller:
                 raise ControllerError("FTTO_PARENT_IFACE is not configured", 503)
             assignment = self._validate(service_id, raw)
             old = self.services.get(service_id)
+            if (old and old["vlan"] == assignment["vlan"] and
+                    old["ipv6_prefix"] == assignment["ipv6_prefix"] and
+                    old.get("ipv6_next_hop_source") == "kea" and old.get("ipv6_next_hop")):
+                assignment["ipv6_next_hop"] = old["ipv6_next_hop"]
+                assignment["ipv6_next_hop_source"] = "kea"
             candidate = {**self.services, service_id: assignment}
             self._assert_unique(candidate)
             try:
@@ -116,9 +120,10 @@ class Controller:
                 self._save(candidate)
             except Exception as exc:
                 try:
-                    if not old or old["ipv6_prefix"] != assignment["ipv6_prefix"]:
+                    if (assignment.get("ipv6_next_hop") and
+                            (not old or old["ipv6_prefix"] != assignment["ipv6_prefix"])):
                         self._remove_ipv6_route(assignment)
-                    if old:
+                    if old and old.get("ipv6_next_hop"):
                         self._apply_ipv6_route(old)
                 except Exception:
                     pass
@@ -141,14 +146,18 @@ class Controller:
             self.services = candidate
             if old and old["vlan"] != assignment["vlan"]:
                 self._remove_vlan_if_unused(old["vlan"], candidate)
-            if old and old["ipv6_prefix"] != assignment["ipv6_prefix"]:
+            if (old and old.get("ipv6_next_hop") and
+                    (old["ipv6_prefix"] != assignment["ipv6_prefix"] or
+                     old["vlan"] != assignment["vlan"])):
                 self._remove_ipv6_route(old)
             elif old and (old["ipv4_gateway"] != assignment["ipv4_gateway"] or
                           ipaddress.ip_interface(old["ipv4"]).network.prefixlen !=
                           ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen):
                 self._remove_vlan_gateway(old["vlan"], old)
-            return {"service_id": service_id, **assignment, "interface": self._ifname(assignment["vlan"]),
-                    "status": "applied"}
+            return {"service_id": service_id, "vlan": assignment["vlan"],
+                    "ipv4": assignment["ipv4"], "ipv4_gateway": assignment["ipv4_gateway"],
+                    "ipv6_prefix": assignment["ipv6_prefix"],
+                    "interface": self._ifname(assignment["vlan"]), "status": "applied"}
 
     def reconcile(self) -> None:
         """Restore Linux VLANs and Kea's in-memory config from persistent COIN state."""
@@ -176,8 +185,50 @@ class Controller:
                     pass
                 raise ControllerError(f"Failed to remove assignment: {exc}", 502) from exc
             self.services = candidate
-            self._remove_ipv6_route(old)
+            if old.get("ipv6_next_hop"):
+                self._remove_ipv6_route(old)
             self._remove_vlan_if_unused(old["vlan"], candidate)
+
+    def learn_dhcp6_next_hop(self, prefix: str, remote_address: str | None) -> None:
+        """Install or remove a return route learned from Kea's IA_PD lease event."""
+        try:
+            network = ipaddress.ip_network(prefix, strict=False)
+        except ValueError as exc:
+            raise ControllerError(f"Invalid delegated prefix: {exc}") from exc
+        if network.version != 6 or network.prefixlen != 56:
+            raise ControllerError("Delegated prefix must be an IPv6 /56")
+        canonical_prefix = str(network)
+        with self.lock:
+            matches = [(sid, item) for sid, item in self.services.items()
+                       if item["ipv6_prefix"] == canonical_prefix]
+            if len(matches) != 1:
+                raise ControllerError("No unique COIN service matches the delegated prefix", 404)
+            service_id, current = matches[0]
+            if remote_address is None:
+                if not current.get("ipv6_next_hop"):
+                    return
+                self._remove_ipv6_route(current)
+                updated = {**current, "ipv6_next_hop": None, "ipv6_next_hop_source": None}
+            else:
+                try:
+                    next_hop = ipaddress.ip_address(remote_address.split("%", 1)[0])
+                except ValueError as exc:
+                    raise ControllerError(f"Invalid DHCPv6 client source address: {exc}") from exc
+                if next_hop.version != 6 or not next_hop.is_link_local:
+                    raise ControllerError("DHCPv6 client source must be link-local")
+                updated = {**current, "ipv6_next_hop": str(next_hop),
+                           "ipv6_next_hop_source": "kea"}
+                self._apply_ipv6_route(updated)
+            candidate = {**self.services, service_id: updated}
+            try:
+                self._save(candidate)
+            except Exception as exc:
+                if current.get("ipv6_next_hop"):
+                    self._apply_ipv6_route(current)
+                else:
+                    self._remove_ipv6_route(updated)
+                raise ControllerError(f"Failed to save learned DHCPv6 route: {exc}", 502) from exc
+            self.services = candidate
 
     def _validate(self, service_id: str, raw: dict[str, Any]) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", service_id):
@@ -196,18 +247,10 @@ class Controller:
             raise ControllerError("ipv4 must be a usable host address, not the network or broadcast address")
         if v6.version != 6 or v6.prefixlen != 56:
             raise ControllerError("ipv6_prefix must be an IPv6 /56")
-        ipv6_next_hop = raw.get("ipv6_next_hop")
-        if ipv6_next_hop is not None:
-            try:
-                ipv6_next_hop = ipaddress.ip_address(ipv6_next_hop)
-            except (ValueError, TypeError) as exc:
-                raise ControllerError(f"Invalid IPv6 next hop: {exc}") from exc
-            if ipv6_next_hop.version != 6 or not ipv6_next_hop.is_link_local:
-                raise ControllerError("ipv6_next_hop must be an IPv6 link-local address")
         vlan = raw["vlan"]
         return {"vlan": vlan, "ipv4": str(v4), "ipv4_gateway": str(v4_gateway),
-                "ipv6_prefix": str(v6),
-                "ipv6_next_hop": str(ipv6_next_hop) if ipv6_next_hop else None}
+                "ipv6_prefix": str(v6), "ipv6_next_hop": None,
+                "ipv6_next_hop_source": None}
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
@@ -272,7 +315,9 @@ class Controller:
                      "dev", self._ifname(vlan), check=False)
 
     def _apply_ipv6_route(self, assignment: dict[str, Any]) -> None:
-        next_hop = assignment.get("ipv6_next_hop") or self.dhcp6_default_next_hop
+        next_hop = assignment.get("ipv6_next_hop")
+        if not next_hop:
+            return
         self._run_ip("-6", "route", "replace", assignment["ipv6_prefix"],
                      "via", next_hop, "dev", self._ifname(assignment["vlan"]))
 
@@ -357,6 +402,13 @@ class Controller:
                      "always-send": True},
                 ],
             } for sid, s in sorted(services.items())],
+            "hooks-libraries": ([{
+                "library": self.kea6_run_script_library,
+                "parameters": {
+                    "name": "/usr/share/kea/scripts/coin-dhcp-route-hook.py",
+                    "sync": False,
+                },
+            }] if self.kea6_run_script_library else []),
             "loggers": [{"name": "kea-dhcp6", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
         }
