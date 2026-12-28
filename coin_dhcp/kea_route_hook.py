@@ -7,12 +7,18 @@ import ipaddress
 import json
 import os
 import sys
+import syslog
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 
 CONFIG_FILE = Path("/etc/kea/coin-dhcp-route-hook.json")
+syslog.openlog("coin-dhcp-route-hook", syslog.LOG_PID, syslog.LOG_DAEMON)
+
+
+def log(message: str) -> None:
+    syslog.syslog(syslog.LOG_INFO, f"coin-dhcp-route-hook: {message}")
 
 
 def post_event(config: dict[str, str], prefix: str, remote_address: str | None) -> None:
@@ -39,7 +45,9 @@ def prefix_from_fields(address: str, prefix_length: str) -> str | None:
 def call_api(config: dict[str, str], prefix: str, remote_address: str | None) -> None:
     try:
         post_event(config, prefix, remote_address)
+        log(f"updated {prefix} remote={remote_address or '-'}")
     except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        log(f"API error for {prefix}: {exc}")
         print(f"coin-dhcp route hook: {prefix}: {exc}", file=sys.stderr)
 
 
@@ -109,6 +117,13 @@ def main() -> int:
         print(f"coin-dhcp route hook: cannot read configuration: {exc}", file=sys.stderr)
         return 1
     hook = sys.argv[1]
+    log(
+        f"called hook={hook} remote={os.environ.get('QUERY6_REMOTE_ADDR', '-') } "
+        f"leases={os.environ.get('LEASES6_SIZE', '-')} "
+        f"deleted={os.environ.get('DELETED_LEASES6_SIZE', '-')} "
+        f"lease={os.environ.get('LEASE6_ADDRESS', '-')} "
+        f"prefix_len={os.environ.get('LEASE6_PREFIX_LEN', '-')}"
+    )
     if hook == "leases6_committed":
         committed(config)
     elif hook in {"lease6_renew", "lease6_rebind"}:
