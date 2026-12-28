@@ -33,7 +33,8 @@ class Controller:
     def __init__(self, parent_iface: str, state_file: Path, kea_url: str,
                  kea_user: str, kea_password_file: Path,
                  kea4_unit: str, kea6_unit: str,
-                 dhcp4_server_identifier: str | None):
+                 dhcp4_server_identifier: str | None,
+                 dhcp6_default_next_hop: str = "fe80::1"):
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", parent_iface):
             raise ValueError("Invalid FTTO_PARENT_IFACE")
         self.parent_iface = parent_iface
@@ -44,6 +45,13 @@ class Controller:
         self.kea4_unit = kea4_unit
         self.kea6_unit = kea6_unit
         self.dhcp4_server_identifier = dhcp4_server_identifier
+        try:
+            parsed_next_hop = ipaddress.ip_address(dhcp6_default_next_hop)
+        except ValueError as exc:
+            raise ValueError("DHCP6_DEFAULT_NEXT_HOP must be an IPv6 link-local address") from exc
+        if parsed_next_hop.version != 6 or not parsed_next_hop.is_link_local:
+            raise ValueError("DHCP6_DEFAULT_NEXT_HOP must be an IPv6 link-local address")
+        self.dhcp6_default_next_hop = str(parsed_next_hop)
         self.kea4_socket = Path(os.getenv("KEA4_CONTROL_SOCKET", "/run/kea/kea4-ctrl-socket"))
         self.kea6_socket = Path(os.getenv("KEA6_CONTROL_SOCKET", "/run/kea/kea6-ctrl-socket"))
         self.lock = threading.RLock()
@@ -79,7 +87,8 @@ class Controller:
                    os.getenv("KEA_CONTROL_USER", "coin-dhcp"),
                    Path(os.getenv("KEA_CONTROL_PASSWORD_FILE", "/etc/kea/kea-api-password")),
                    os.getenv("KEA4_UNIT", "kea-dhcp4-server.service"),
-                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"), server_id)
+                   os.getenv("KEA6_UNIT", "kea-dhcp6-server.service"), server_id,
+                   os.getenv("DHCP6_DEFAULT_NEXT_HOP", "fe80::1"))
 
     def _load_state(self) -> dict[str, dict[str, Any]]:
         try:
@@ -107,10 +116,9 @@ class Controller:
                 self._save(candidate)
             except Exception as exc:
                 try:
-                    if (assignment.get("ipv6_next_hop") and
-                            (not old or old["ipv6_prefix"] != assignment["ipv6_prefix"])):
+                    if not old or old["ipv6_prefix"] != assignment["ipv6_prefix"]:
                         self._remove_ipv6_route(assignment)
-                    if old and old.get("ipv6_next_hop"):
+                    if old:
                         self._apply_ipv6_route(old)
                 except Exception:
                     pass
@@ -133,9 +141,7 @@ class Controller:
             self.services = candidate
             if old and old["vlan"] != assignment["vlan"]:
                 self._remove_vlan_if_unused(old["vlan"], candidate)
-            if (old and old.get("ipv6_next_hop") and
-                    (old["ipv6_prefix"] != assignment["ipv6_prefix"] or
-                     not assignment.get("ipv6_next_hop"))):
+            if old and old["ipv6_prefix"] != assignment["ipv6_prefix"]:
                 self._remove_ipv6_route(old)
             elif old and (old["ipv4_gateway"] != assignment["ipv4_gateway"] or
                           ipaddress.ip_interface(old["ipv4"]).network.prefixlen !=
@@ -170,8 +176,7 @@ class Controller:
                     pass
                 raise ControllerError(f"Failed to remove assignment: {exc}", 502) from exc
             self.services = candidate
-            if old.get("ipv6_next_hop"):
-                self._remove_ipv6_route(old)
+            self._remove_ipv6_route(old)
             self._remove_vlan_if_unused(old["vlan"], candidate)
 
     def _validate(self, service_id: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -267,9 +272,7 @@ class Controller:
                      "dev", self._ifname(vlan), check=False)
 
     def _apply_ipv6_route(self, assignment: dict[str, Any]) -> None:
-        next_hop = assignment.get("ipv6_next_hop")
-        if not next_hop:
-            return
+        next_hop = assignment.get("ipv6_next_hop") or self.dhcp6_default_next_hop
         self._run_ip("-6", "route", "replace", assignment["ipv6_prefix"],
                      "via", next_hop, "dev", self._ifname(assignment["vlan"]))
 
