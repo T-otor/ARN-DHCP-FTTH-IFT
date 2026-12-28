@@ -101,7 +101,7 @@ class Controller:
             candidate = {**self.services, service_id: assignment}
             self._assert_unique(candidate)
             try:
-                self._ensure_vlan(assignment["vlan"])
+                self._ensure_vlan(assignment["vlan"], assignment)
                 self._apply_kea_with_interface_refresh(candidate)
                 self._save(candidate)
             except Exception as exc:
@@ -110,14 +110,24 @@ class Controller:
                     self._apply_kea(self.services)
                 except Exception:
                     pass
-                if old is None:
+                if old is None or old["vlan"] != assignment["vlan"]:
                     self._remove_vlan_if_unused(assignment["vlan"], self.services)
+                else:
+                    self._ensure_vlan(old["vlan"], old)
+                    if (old["ipv4_gateway"] != assignment["ipv4_gateway"] or
+                            ipaddress.ip_interface(old["ipv4"]).network.prefixlen !=
+                            ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen):
+                        self._remove_vlan_gateway(assignment["vlan"], assignment)
                 if isinstance(exc, ControllerError):
                     raise
                 raise ControllerError(f"Failed to apply assignment: {exc}", 502) from exc
             self.services = candidate
             if old and old["vlan"] != assignment["vlan"]:
                 self._remove_vlan_if_unused(old["vlan"], candidate)
+            elif old and (old["ipv4_gateway"] != assignment["ipv4_gateway"] or
+                          ipaddress.ip_interface(old["ipv4"]).network.prefixlen !=
+                          ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen):
+                self._remove_vlan_gateway(old["vlan"], old)
             return {"service_id": service_id, **assignment, "interface": self._ifname(assignment["vlan"]),
                     "status": "applied"}
 
@@ -126,8 +136,8 @@ class Controller:
         with self.lock:
             if self.parent_iface == "UNCONFIGURED":
                 raise RuntimeError("FTTO_PARENT_IFACE is not configured")
-            for vlan in sorted({s["vlan"] for s in self.services.values()}):
-                self._ensure_vlan(vlan)
+            for assignment in self.services.values():
+                self._ensure_vlan(assignment["vlan"], assignment)
             self._apply_kea_with_interface_refresh(self.services)
 
     def delete(self, service_id: str) -> None:
@@ -171,7 +181,7 @@ class Controller:
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
-        for field in ("vlan", "ipv6_prefix"):
+        for field in ("vlan", "ipv4_gateway", "ipv6_prefix"):
             values = [item[field] for item in services.values()]
             if len(values) != len(set(values)):
                 raise ControllerError(f"Each service must have a unique {field}", 409)
@@ -191,18 +201,27 @@ class Controller:
             command = " ".join(["ip", *args])
             raise ControllerError(f"{command} failed: {detail}", 502) from exc
 
-    def _ensure_vlan(self, vlan: int) -> None:
+    def _ensure_vlan(self, vlan: int, assignment: dict[str, Any] | None = None) -> None:
         name = self._ifname(vlan)
         probe = self._run_ip("link", "show", "dev", name, check=False)
         if probe.returncode:
             self._run_ip("link", "add", "link", self.parent_iface, "name", name, "type", "vlan", "id", str(vlan))
-        # Kea's DHCPv4 raw socket needs a usable IPv4 address on the listening
-        # interface. Keep this transport address separate from the client's /32.
+        # Kea's DHCPv4 raw socket needs its transport address. Keep it alongside
+        # the service gateway, which is also the router address advertised to clients.
         address_check = self._run_ip("-4", "-o", "address", "show", "dev", name)
-        if " inet " not in f" {address_check.stdout} ":
-            server_ip = self._vlan_server_address(vlan)
+        server_ip = self._vlan_server_address(vlan)
+        if f"{server_ip}/32" not in address_check.stdout:
             self._run_ip("address", "replace", f"{server_ip}/32", "dev", name, "scope", "link")
+        if assignment:
+            prefixlen = ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen
+            self._run_ip("address", "replace", f"{assignment['ipv4_gateway']}/{prefixlen}",
+                         "dev", name, "scope", "link")
         self._run_ip("link", "set", "dev", name, "up")
+
+    def _remove_vlan_gateway(self, vlan: int, assignment: dict[str, Any]) -> None:
+        prefixlen = ipaddress.ip_interface(assignment["ipv4"]).network.prefixlen
+        self._run_ip("address", "del", f"{assignment['ipv4_gateway']}/{prefixlen}",
+                     "dev", self._ifname(vlan), check=False)
 
     @staticmethod
     def _vlan_server_address(vlan: int) -> str:

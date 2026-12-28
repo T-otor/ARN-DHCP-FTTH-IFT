@@ -5,7 +5,7 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 ## Choix retenus
 
 - Kea DHCPv4 et DHCPv6 sont les moteurs DHCP. Chaque VLAN a un scope propre.
-- L'IPv4 est une adresse client avec son préfixe (par exemple `45.8.205.250/29`). Le DHCP ne distribue que cette adresse, annonce le masque et la gateway IPv4 indiquée, ainsi que les DNS/NTP configurés. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
+- L'IPv4 est une adresse client avec son préfixe (par exemple `45.8.205.250/29`). Le DHCP ne distribue que cette adresse et annonce le masque et la gateway. La gateway fournie (par exemple `45.8.205.254`) est également configurée sur l'interface VLAN du serveur ; l'adresse technique `169.254.x.y/32` de Kea reste présente. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
 - Le `/56` reçu de COIN est délégué en DHCPv6-PD (IA_PD) au routeur qui le demande sur le VLAN. Il faut configurer le routeur client pour demander un préfixe et l'annoncer sur son LAN. DHCPv6-PD ne transmet pas de gateway IPv6 par l'option routeur DHCPv6 ; la route par défaut IPv6 est annoncée par Router Advertisement.
 - Le serveur écoute les interfaces VLAN locales, pas un relais. L'interface parente est le trunk FTTO.
 - Le contrôleur donne à chaque interface VLAN une IPv4 serveur `169.254.x.y/32` déterministe et distincte de l'adresse client. Elle permet à Kea d'ouvrir son socket DHCPv4 et n'est pas distribuée au client.
