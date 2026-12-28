@@ -254,17 +254,14 @@ class Controller:
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
-        # A gateway address can be reused on separate VLAN interfaces. Linux
-        # keeps those addresses scoped to their interface, so only VLANs and
-        # delegated IPv6 prefixes need to be unique here.
         for field in ("vlan", "ipv6_prefix"):
             values = [item[field] for item in services.values()]
             if len(values) != len(set(values)):
                 raise ControllerError(f"Each service must have a unique {field}", 409)
-        ipv4_networks = [str(ipaddress.ip_interface(item["ipv4"]).network)
-                         for item in services.values()]
-        if len(ipv4_networks) != len(set(ipv4_networks)):
-            raise ControllerError("Each service must have a unique IPv4 subnet", 409)
+        ipv4_addresses = [str(ipaddress.ip_interface(item["ipv4"]).ip)
+                          for item in services.values()]
+        if len(ipv4_addresses) != len(set(ipv4_addresses)):
+            raise ControllerError("Each service must have a unique IPv4 address", 409)
 
     def _ifname(self, vlan: int) -> str:
         return f"{self.parent_iface}.{vlan}"
@@ -347,33 +344,45 @@ class Controller:
             }]
         else:
             dhcp4_server_option = []
-        dhcp4 = {
-            "interfaces-config": {"interfaces": interfaces},
-            "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
-            "lease-database": {"type": "memfile", "persist": True, "name": "/var/lib/kea/kea-leases4.csv"},
-            "valid-lifetime": 3600,
-            "renew-timer": 900,
-            "rebind-timer": 1800,
-            "subnet4": [{
-                "id": self._subnet_id(sid, s),
-                "subnet": str(ipaddress.ip_interface(s["ipv4"]).network),
-                "interface": self._ifname(s["vlan"]),
-                # Kea accepts pools as an address range or a CIDR, not a bare host.
-                # Use a one-address range so only the assigned customer IP is offered.
-                "pools": [{"pool": (
-                    f"{ipaddress.ip_interface(s['ipv4']).ip} - "
-                    f"{ipaddress.ip_interface(s['ipv4']).ip}"
-                )}],
+        subnet4_by_network: dict[str, dict[str, Any]] = {}
+        client_classes = []
+        for sid, service in sorted(services.items()):
+            network = str(ipaddress.ip_interface(service["ipv4"]).network)
+            subnet = subnet4_by_network.setdefault(network, {
+                # Preserve the old per-service subnet ID for the first service
+                # in a network, keeping existing leases associated where possible.
+                "id": self._subnet_id(sid, service),
+                "subnet": network,
                 "option-data": [
-                    {"name": "subnet-mask", "data": str(ipaddress.ip_interface(s["ipv4"]).network.netmask)},
-                    {"name": "routers", "data": s["ipv4_gateway"]},
+                    {"name": "subnet-mask", "data": str(ipaddress.ip_network(network).netmask)},
                     *dhcp4_server_option,
                     {"name": "domain-name-servers", "data": ", ".join(DHCP4_DNS_SERVERS),
                      "always-send": True},
                     {"name": "ntp-servers", "data": ", ".join(DHCP4_NTP_SERVERS),
                      "always-send": True},
                 ],
-            } for sid, s in sorted(services.items())],
+                "pools": [],
+            })
+            client_class = f"coin_vlan_{service['vlan']}"
+            client_classes.append({
+                "name": client_class,
+                "test": f'pkt.iface == "{self._ifname(service["vlan"])}"',
+            })
+            subnet["pools"].append({
+                "pool": f"{ipaddress.ip_interface(service['ipv4']).ip} - "
+                        f"{ipaddress.ip_interface(service['ipv4']).ip}",
+                "client-class": client_class,
+                "option-data": [{"name": "routers", "data": service["ipv4_gateway"]}],
+            })
+        dhcp4 = {
+            "interfaces-config": {"interfaces": interfaces},
+            "client-classes": client_classes,
+            "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
+            "lease-database": {"type": "memfile", "persist": True, "name": "/var/lib/kea/kea-leases4.csv"},
+            "valid-lifetime": 3600,
+            "renew-timer": 900,
+            "rebind-timer": 1800,
+            "subnet4": list(subnet4_by_network.values()),
             "loggers": [{"name": "kea-dhcp4", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
         }

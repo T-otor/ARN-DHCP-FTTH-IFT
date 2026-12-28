@@ -4,7 +4,7 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 
 ## Choix retenus
 
-- Kea DHCPv4 et DHCPv6 sont les moteurs DHCP. Chaque VLAN a un scope propre.
+- Kea DHCPv4 et DHCPv6 sont les moteurs DHCP. Les préfixes IPv6 restent propres à chaque VLAN. Plusieurs VLAN peuvent partager un même sous-réseau IPv4 : Kea le déclare une seule fois et réserve une adresse client par VLAN, sélectionnée d'après l'interface d'arrivée.
 - L'IPv4 est une adresse client avec son préfixe (par exemple `45.8.205.250/29`). Le DHCP ne distribue que cette adresse et annonce le masque et la gateway. La gateway fournie (par exemple `45.8.205.254`) est également configurée sur l'interface VLAN du serveur ; l'adresse technique `169.254.x.y/32` de Kea reste présente. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
 - Le `/56` reçu de COIN est attribué au routeur client en DHCPv6-PD (IA_PD) sur le VLAN : Kea propose uniquement ce préfixe, avec une longueur déléguée de `/56`. Le routeur client doit être configuré comme client DHCPv6-PD, puis annoncer sur ses LAN les sous-réseaux qu'il découpe dans ce `/56`. La délégation de préfixe remplace l'attribution du préfixe par Router Advertisement ; elle ne remplace pas les Router Advertisements eux-mêmes. DHCPv6 ne fournit pas de route par défaut : le routeur d'accès doit continuer à annoncer la route par défaut IPv6 sur le VLAN, et le routeur client doit écouter ces annonces.
 - Le forwarding IPv6 Linux est activé par l'installateur et persiste dans `/etc/sysctl.d/90-coin-dhcp-ipv6-forwarding.conf`. Un hook Kea apprend l'adresse link-local source de chaque demande IA_PD et installe la route de retour du `/56` sur le VLAN correspondant. Le contrôleur conserve ce next-hop et restaure les routes au démarrage. Le routeur client n'a pas besoin d'une adresse WAN globale fixe. BIRD annonce l'agrégat/préfixe selon sa configuration existante.
@@ -53,7 +53,7 @@ Le script arrête et retire `coin-dhcp.service`, supprime l'application, ses sec
 }
 ```
 
-`DELETE /v1/services/{service_id}` retire le service et sa route IPv6 gérée. Les VLAN et préfixes sont uniques. Le contrôleur valide l'adresse IPv4 et son préfixe (de `/1` à `/30`), la gateway IPv4 dans ce même sous-réseau, ainsi qu'un préfixe IPv6 `/56`. BIRD annonce/redistribue les préfixes selon sa configuration.
+`DELETE /v1/services/{service_id}` retire le service et sa route IPv6 gérée. Les VLAN, adresses IPv4 client et préfixes IPv6 sont uniques ; plusieurs services peuvent partager le même sous-réseau et la même gateway IPv4 sur des VLAN différents. Le contrôleur valide l'adresse IPv4 et son préfixe (de `/1` à `/30`), la gateway IPv4 dans ce même sous-réseau, ainsi qu'un préfixe IPv6 `/56`. BIRD annonce/redistribue les préfixes selon sa configuration.
 
 Exemple :
 
@@ -71,4 +71,5 @@ Les erreurs de validation ou de configuration sont renvoyées en HTTP 4xx/5xx. L
 - Une seule livraison/port client est supposée par VLAN : le DHCP distribue une seule IPv4 par livraison, avec le masque et la gateway annoncés au client.
 - Le contrôleur ne configure pas le routeur du client et ne modifie pas BIRD. Les routes sont annoncées/redistribuées par BIRD selon la configuration existante.
 - Certaines architectures d'accès nécessitent un relais DHCP ou un réseau de transit distinct ; dans ce cas, le backend d'interface doit évoluer pour utiliser l'option relay/link-selection au lieu de créer une sous-interface serveur.
+- Les VLAN, les adresses IPv4 client et les préfixes IPv6 sont uniques. Un même sous-réseau IPv4 et une même gateway peuvent être réutilisés sur plusieurs VLAN ; chaque adresse client doit rester distincte.
 - La suppression de VLAN est volontairement séparée de la suppression d'un service : plusieurs équipements réseau peuvent dépendre du même VLAN et les ports ne sont pas gérés par cette API.
