@@ -15,6 +15,14 @@ from pathlib import Path
 from typing import Any
 
 
+DHCP4_DNS_SERVERS = ("89.234.141.66", "185.233.100.100")
+DHCP6_DNS_SERVERS = ("2a00:5881:8100:1000::3", "2a0c:e300::100")
+# Cloudflare's public anycast NTP service; these addresses are documented for
+# clients that receive numeric servers via DHCP rather than an NTP hostname.
+DHCP4_NTP_SERVERS = ("162.159.200.1", "162.159.200.123")
+DHCP6_NTP_SERVERS = ("2606:4700:f1::1", "2606:4700:f1::123")
+
+
 class ControllerError(Exception):
     def __init__(self, message: str, status_code: int = 400):
         super().__init__(message)
@@ -145,22 +153,32 @@ class Controller:
             raise ControllerError("service_id contains unsupported characters")
         try:
             v4 = ipaddress.ip_interface(raw["ipv4"])
+            v4_gateway = ipaddress.ip_address(raw["ipv4_gateway"])
             v6 = ipaddress.ip_network(raw["ipv6_prefix"], strict=True)
         except (KeyError, ValueError, TypeError) as exc:
             raise ControllerError(f"Invalid address or prefix: {exc}") from exc
-        if v4.version != 4 or v4.network.prefixlen != 32:
-            raise ControllerError("ipv4 must be an IPv4 address with /32")
-        if v6.version != 6 or v6.prefixlen != 64:
-            raise ControllerError("ipv6_prefix must be an IPv6 /64")
+        if v4.version != 4 or v4.network.prefixlen > 30:
+            raise ControllerError("ipv4 must be an IPv4 interface from /1 to /30")
+        if v4_gateway.version != 4 or v4_gateway not in v4.network or v4_gateway == v4.ip:
+            raise ControllerError("ipv4_gateway must be a different IPv4 host in the ipv4 subnet")
+        if v4.ip in (v4.network.network_address, v4.network.broadcast_address):
+            raise ControllerError("ipv4 must be a usable host address, not the network or broadcast address")
+        if v6.version != 6 or v6.prefixlen != 56:
+            raise ControllerError("ipv6_prefix must be an IPv6 /56")
         vlan = raw["vlan"]
-        return {"vlan": vlan, "ipv4": str(v4), "ipv6_prefix": str(v6)}
+        return {"vlan": vlan, "ipv4": str(v4), "ipv4_gateway": str(v4_gateway),
+                "ipv6_prefix": str(v6)}
 
     @staticmethod
     def _assert_unique(services: dict[str, dict[str, Any]]) -> None:
-        for field in ("vlan", "ipv4", "ipv6_prefix"):
+        for field in ("vlan", "ipv6_prefix"):
             values = [item[field] for item in services.values()]
             if len(values) != len(set(values)):
                 raise ControllerError(f"Each service must have a unique {field}", 409)
+        ipv4_networks = [str(ipaddress.ip_interface(item["ipv4"]).network)
+                         for item in services.values()]
+        if len(ipv4_networks) != len(set(ipv4_networks)):
+            raise ControllerError("Each service must have a unique IPv4 subnet", 409)
 
     def _ifname(self, vlan: int) -> str:
         return f"{self.parent_iface}.{vlan}"
@@ -199,11 +217,12 @@ class Controller:
 
     def _kea_configs(self, services: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
         interfaces = sorted({self._ifname(s["vlan"]) for s in services.values()})
-        dhcp4_option_data = [{"name": "subnet-mask", "data": "255.255.255.255"}]
         if self.dhcp4_server_identifier:
-            dhcp4_option_data.append({
+            dhcp4_server_option = [{
                 "name": "dhcp-server-identifier", "data": self.dhcp4_server_identifier
-            })
+            }]
+        else:
+            dhcp4_server_option = []
         dhcp4 = {
             "interfaces-config": {"interfaces": interfaces},
             "control-socket": {"socket-type": "unix", "socket-name": "/run/kea/kea4-ctrl-socket"},
@@ -212,10 +231,19 @@ class Controller:
             "renew-timer": 900,
             "rebind-timer": 1800,
             "subnet4": [{
-                "id": self._subnet_id(sid, s), "subnet": s["ipv4"],
+                "id": self._subnet_id(sid, s),
+                "subnet": str(ipaddress.ip_interface(s["ipv4"]).network),
                 "interface": self._ifname(s["vlan"]),
-                "pools": [{"pool": s["ipv4"]}],
-                "option-data": dhcp4_option_data,
+                "pools": [{"pool": str(ipaddress.ip_interface(s["ipv4"]).ip)}],
+                "option-data": [
+                    {"name": "subnet-mask", "data": str(ipaddress.ip_interface(s["ipv4"]).network.netmask)},
+                    {"name": "routers", "data": s["ipv4_gateway"]},
+                    *dhcp4_server_option,
+                    {"name": "domain-name-servers", "data": ", ".join(DHCP4_DNS_SERVERS),
+                     "always-send": True},
+                    {"name": "ntp-servers", "data": ", ".join(DHCP4_NTP_SERVERS),
+                     "always-send": True},
+                ],
             } for sid, s in sorted(services.items())],
             "loggers": [{"name": "kea-dhcp4", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],
@@ -236,9 +264,17 @@ class Controller:
                 # Kea expects a bare IPv6 address in `prefix`; lengths are separate fields.
                 "pd-pools": [{
                     "prefix": str(ipaddress.ip_network(s["ipv6_prefix"]).network_address),
-                    "prefix-len": 64,
-                    "delegated-len": 64,
+                    "prefix-len": 56,
+                    "delegated-len": 56,
                 }],
+                "option-data": [
+                    {"name": "dns-servers", "data": ", ".join(DHCP6_DNS_SERVERS),
+                     "always-send": True},
+                    # Kea 2.6 (used by the current deployment) supports RFC 4075's
+                    # IPv6 SNTP server option; advertise Cloudflare NTP endpoints.
+                    {"name": "sntp-servers", "data": ", ".join(DHCP6_NTP_SERVERS),
+                     "always-send": True},
+                ],
             } for sid, s in sorted(services.items())],
             "loggers": [{"name": "kea-dhcp6", "output-options": [{"output": "stdout"}],
                          "severity": "INFO"}],

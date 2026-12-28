@@ -5,12 +5,13 @@ Service Linux qui reçoit les affectations de COIN, crée les interfaces VLAN su
 ## Choix retenus
 
 - Kea DHCPv4 et DHCPv6 sont les moteurs DHCP. Chaque VLAN a un scope propre.
-- L'IPv4 `/32` est l'unique adresse du pool sur son VLAN. Le premier client DHCPv4 du VLAN la reçoit ; le bail Kea la maintient liée à son client tant qu'il est valide. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
-- Le `/64` reçu de COIN est délégué en DHCPv6-PD (IA_PD) au routeur qui le demande sur le VLAN. Il faut configurer le routeur client pour demander un préfixe et l'annoncer sur son LAN.
+- L'IPv4 est une adresse client avec son préfixe (par exemple `45.8.205.250/29`). Le DHCP ne distribue que cette adresse, annonce le masque et la gateway IPv4 indiquée, ainsi que les DNS/NTP configurés. COIN ne fournit pas de MAC/client-ID, donc une réservation à une identité matérielle n'est pas possible.
+- Le `/56` reçu de COIN est délégué en DHCPv6-PD (IA_PD) au routeur qui le demande sur le VLAN. Il faut configurer le routeur client pour demander un préfixe et l'annoncer sur son LAN. DHCPv6-PD ne transmet pas de gateway IPv6 par l'option routeur DHCPv6 ; la route par défaut IPv6 est annoncée par Router Advertisement.
 - Le serveur écoute les interfaces VLAN locales, pas un relais. L'interface parente est le trunk FTTO.
 - Le contrôleur donne à chaque interface VLAN une IPv4 serveur `169.254.x.y/32` déterministe et distincte de l'adresse client. Elle permet à Kea d'ouvrir son socket DHCPv4 et n'est pas distribuée au client.
 - L'installateur prend l'IPv4 globale de `lo` comme identifiant serveur DHCPv4 si elle existe. Cette adresse est distincte du `/32` client et doit être joignable par le client pour ses renouvellements.
-- Le contrôleur ne devine pas de passerelle IPv4. Un `/32` a besoin d'un modèle de routage défini par l'opérateur (par exemple option DHCP 121, ou next-hop configuré côté client) pour donner de la connectivité au-delà du lien.
+- La gateway IPv4 indiquée doit appartenir au sous-réseau de l'adresse client.
+- Chaque bail DHCPv4 annonce systématiquement les DNS `89.234.141.66` et `185.233.100.100`, ainsi que les serveurs NTP IPv4 anycast de Cloudflare. Chaque réponse DHCPv6 annonce les DNS `2a00:5881:8100:1000::3` et `2a0c:e300::100`, et les adresses NTP IPv6 de Cloudflare via l'option SNTP prise en charge par Kea 2.6.
 
 Le service d'API et les démons Kea tournent sur l'hôte Linux. Le contrôleur a besoin des droits root pour créer les VLAN et du socket Kea Control Agent local. Garder l'API derrière le réseau de gestion / un reverse proxy TLS.
 
@@ -33,12 +34,13 @@ Par défaut l'API écoute sur `127.0.0.1:8080`. Pour que COIN l'appelle à dista
 ```json
 {
   "vlan": 210,
-  "ipv4": "192.0.2.10/32",
-  "ipv6_prefix": "2001:db8:1200:210::/64"
+  "ipv4": "45.8.205.250/29",
+  "ipv4_gateway": "45.8.205.254",
+  "ipv6_prefix": "2001:db8:1200::/56"
 }
 ```
 
-`DELETE /v1/services/{service_id}` retire le service. Les VLAN et préfixes sont uniques. Le contrôleur valide le format `/32` et `/64`; BIRD annonce/redistribue les routes selon sa configuration.
+`DELETE /v1/services/{service_id}` retire le service. Les VLAN et préfixes sont uniques. Le contrôleur valide l'adresse IPv4 et son préfixe (de `/1` à `/30`), la gateway IPv4 dans ce même sous-réseau, ainsi qu'un préfixe IPv6 `/56`; BIRD annonce/redistribue les routes selon sa configuration.
 
 Exemple :
 
@@ -46,14 +48,14 @@ Exemple :
 curl -X PUT http://127.0.0.1:8080/v1/services/client-123 \
   -H 'Authorization: Bearer secret-long-et-aleatoire' \
   -H 'Content-Type: application/json' \
-  -d '{"vlan":210,"ipv4":"192.0.2.10/32","ipv6_prefix":"2001:db8:1200:210::/64"}'
+  -d '{"vlan":210,"ipv4":"45.8.205.250/29","ipv4_gateway":"45.8.205.254","ipv6_prefix":"2001:db8:1200::/56"}'
 ```
 
 Les erreurs de validation ou de configuration sont renvoyées en HTTP 4xx/5xx. L'état est stocké dans un fichier JSON atomique et rechargé au démarrage. En cas d'échec Kea, l'opération est annulée côté état ; vérifier les journaux Kea et du contrôleur avant de retenter.
 
 ## Limites d'exploitation
 
-- Une seule livraison/port client est supposée par VLAN : l'IPv4 est un pool singleton.
+- Une seule livraison/port client est supposée par VLAN : le DHCP distribue une seule IPv4 par livraison, avec le masque et la gateway annoncés au client.
 - Le contrôleur ne configure pas le routeur du client et ne modifie pas BIRD. Les routes sont annoncées/redistribuées par BIRD selon la configuration existante.
-- Vérifier le support Kea de DHCPv4 avec un scope `/32` sur la version distribuée. Certaines architectures d'accès nécessitent un relais DHCP ou un réseau de transit distinct ; dans ce cas, le backend d'interface doit évoluer pour utiliser l'option relay/link-selection au lieu de créer une sous-interface serveur.
+- Certaines architectures d'accès nécessitent un relais DHCP ou un réseau de transit distinct ; dans ce cas, le backend d'interface doit évoluer pour utiliser l'option relay/link-selection au lieu de créer une sous-interface serveur.
 - La suppression de VLAN est volontairement séparée de la suppression d'un service : plusieurs équipements réseau peuvent dépendre du même VLAN et les ports ne sont pas gérés par cette API.

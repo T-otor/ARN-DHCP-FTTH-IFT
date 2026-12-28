@@ -14,6 +14,7 @@ class Assignment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     vlan: int = Field(ge=1, le=4094)
     ipv4: str
+    ipv4_gateway: str
     ipv6_prefix: str
 
 
